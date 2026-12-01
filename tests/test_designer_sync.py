@@ -390,3 +390,96 @@ def test_quoted_server_flag_and_file_case():
     assert conn_arg('/S"srv\\Main"') == '/S"srv\\Main"'
     assert conn_arg('FILE=C:\\Bases\\Main;') == '/F"C:\\Bases\\Main"'
     assert conn_arg('file="C:\\Bases\\Main";') == '/F"C:\\Bases\\Main"'
+
+
+def _report(*versions):
+    """Отчёт хранилища во внутреннем формате табличного документа: ячейки {"#","…"}."""
+    cells = ["Отчет по версиям хранилища"]
+    for ver, user, date, time, comment, objects in versions:
+        cells += ["Версия:", str(ver), "Пользователь:", user, "Дата создания:", date,
+                  "Время создания:", time, "Комментарий:", comment]
+        for kind, names in objects.items():
+            cells += [kind] + names
+    return "{" + ",".join('{"#","%s"}' % c.replace('"', '""') for c in cells) + "}"
+
+
+def test_parse_repo_report_versions_and_objects():
+    m = _load()
+    text = _report((7, "Иванов", "30.11.2026", "9:05:01", 'DEV1C-1 "кавычки"',
+                    {"Изменены:": ["ОбщийМодуль.А"], "Удалены:": ["Справочник.Б"]}))
+    [v] = m.parse_repo_report(text)
+    assert (v["ver"], v["user"], v["comment"]) == (7, "Иванов", 'DEV1C-1 "кавычки"')
+    assert v["objects"] == [("~", "ОбщийМодуль.А"), ("-", "Справочник.Б")]
+    assert m._version_dt(v).hour == 9
+
+
+def test_check_versions_findings():
+    m = _load()
+    vs = m.parse_repo_report(_report(
+        (1, "Админ", "20.11.2026", "10:00:00", "", {"Добавлены:": [f"О.{i}" for i in range(150)]}),
+        (2, "Иванов", "21.11.2026", "10:00:00", "DEV1C-1", {"Изменены:": ["ОбщийМодуль.А"]}),
+        (3, "Иванов", "21.11.2026", "11:00:00", "DEV1C-1 доп", {"Изменены:": ["ОбщийМодуль.А"]}),
+        (4, "Петров", "22.11.2026", "10:00:00", "без номера", {"Изменены:": ["ОбщийМодуль.Б"]}),
+        (5, "Петров", "22.11.2026", "11:00:00", "DEV1C-2", {"Изменены:": ["ОбщийМодуль.Б"],
+                                                          "Удалены:": ["Справочник.В"]}),
+        (6, "Сидоров", "23.11.2026", "10:00:00", "DEV1C-3", {"Изменены:": ["ОбщийМодуль.Б"]}),
+    ))
+    got = m.check_versions(vs, approved=["DEV1C-1", "DEV1C-3", "DEV1C-9"])
+    f = "\n".join(got["findings"])
+    assert "v1 (Админ): пустой комментарий" in f
+    assert "массовая версия, объектов 150" in f and "О.1:" not in f      # v1 не пересекается со всеми
+    assert "v4 (Петров): в комментарии нет номера задачи" in f
+    assert "удалены объекты: Справочник.В" in f
+    assert "ОбщийМодуль.Б: разные авторы в 3 версиях" in f
+    assert "ОбщийМодуль.А" not in f                                       # один автор подряд — норма
+    assert "DEV1C-2: помещено (v5), но нет в одобренном списке" in f
+    assert "DEV1C-9: в одобренном списке, но в хранилище за период версий нет" in f
+    assert got["tickets"]["DEV1C-1"] == [2, 3]
+    md = m.history_markdown(vs, got, "КЗ")
+    assert "| DEV1C-1 | v2, v3 | Иванов |" in md and "### v6 — Сидоров" in md
+    assert "Новых версий нет" in m.history_markdown([], {"tickets": {}, "findings": []}, "КЗ")
+
+
+def test_repo_marks_roundtrip(tmp_path, monkeypatch):
+    m = _load()
+    monkeypatch.setenv("ONEC_REPO_MARKS", str(tmp_path / "marks.json"))
+    assert m.read_mark(r"srv\Base") is None
+    m.save_mark(r"srv\Base", None, 12)
+    m.save_mark(r"srv\Base", "Ext", 5)
+    assert (m.read_mark(r"srv\Base"), m.read_mark(r"srv\Base", "Ext")) == (12, 5)
+
+
+def test_designer_failure_does_not_leak_repo_password():
+    # ApplyError печатался с action целиком: /ConfigurationRepositoryP "<пароль>" уходил в чат открытым
+    import pytest
+    _load()
+    from onec_metadata.apply import dumpload
+
+    class FailRunner:
+        shell = True
+        def run(self, cmd, timeout=0):
+            return 1, "__DSGN_FAIL__"
+        def read_text(self, path, timeout=0):
+            return "Пользователь ИБ не идентифицирован"
+
+    action = '/ConfigurationRepositoryF tcp://h/R /ConfigurationRepositoryN "u" /ConfigurationRepositoryP "S3cret-pw" /ConfigurationRepositoryReport'
+    with pytest.raises(dumpload.ApplyError) as e:
+        dumpload._run_designer(FailRunner(), r"srv\Base", "user", "ib-pw", action, [], r"C:\w\log.txt")
+    assert "S3cret-pw" not in str(e.value) and "ib-pw" not in str(e.value)
+
+
+def test_designer_no_license_is_failure_despite_exit_0():
+    # 1cv8 на файловой базе без лицензии отвечает кодом 0 — ложный успех ломал history («новых версий нет»)
+    import pytest
+    _load()
+    from onec_metadata.apply import dumpload
+
+    class NoLicense:
+        shell = True
+        def run(self, cmd, timeout=0):
+            return 0, "__DSGN_OK__"
+        def read_text(self, path, timeout=0):
+            return "Не найдена лицензия. Не обнаружен ключ защиты программы"
+
+    with pytest.raises(dumpload.ApplyError):
+        dumpload._run_designer(NoLicense(), r"srv\Base", "u", "p", "/ConfigurationRepositoryReport", [], r"C:\w\l.txt")

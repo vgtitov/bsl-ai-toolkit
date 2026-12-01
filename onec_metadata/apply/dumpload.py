@@ -69,11 +69,13 @@ def _run_designer(r: Runner, ib: str, user: str, pwd: str, action: str,
         code, out = r.run(cmd, timeout=timeout)
         ok_run = (code == 0)
     logtxt = _read_log(r, log)
+    # «Не найдена лицензия» приходит с кодом 0 — без этой проверки прогон рапортует успех
     ok = ok_run and ("Ошибк" not in logtxt) and \
-         ("недостаточно прав" not in logtxt.lower())
+         ("недостаточно прав" not in logtxt.lower()) and ("не найдена лицензия" not in logtxt.lower())
     if not ok:
         raise ApplyError(
-            f"designer {action} failed\ncmd: {mask_password(cmd)}\n"
+            # action может нести /ConfigurationRepositoryP (repo_conn) — маска и на нём
+            f"designer {mask_password(action)} failed\ncmd: {mask_password(cmd)}\n"
             f"out: {out.strip()[:500]}\nlog: {logtxt.strip()[:2000]}")
 
 

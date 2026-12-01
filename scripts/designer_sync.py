@@ -29,6 +29,11 @@
        [--objects "ОбщийМодуль.X"] [--comment "TICKET-1"] [--force] [--ext Имя]
        — хранилище; креды ONEC_REPO_PATH_/USER_/PASS_<КЛЮЧ>. lock/commit — только с явного
          разрешения разработчика (захват блокирует коллег).
+  repo history --base ... [--from N | --since ДД.ММ.ГГГГ] [--md файл] [--approved файл] [--mark]
+       — что пришло в хранилище: версии (автор, дата, комментарий, объекты), проверки (нет номера
+         задачи, удаления, один объект у разных авторов, сверка с одобренным списком) и описание
+         в markdown. Только чтение. Без --from/--since — версии после отметки прошлого `--mark`
+         (файл ONEC_REPO_MARKS, по умолчанию ~/.onec_repo_marks.json), без отметки — вся история.
   updatedb --base ... [--host] [--contour] [--ext Имя]  — UpdateDBCfg (с разрешения)
 
 Учётка ИБ: логин ONEC_IB_USER_<КЛЮЧ> (фолбэк ONEC_IB_USER). Цикл правки модуля в базе с
@@ -287,6 +292,180 @@ def run_repo(r, base, user, password, repo, op, ext=None, objects=None, comment=
             r.remove(objects_file)
 
 
+def repo_report(r, base, user, password, repo, ext=None, from_version=None, workdir=None) -> str:
+    """Отчёт по версиям хранилища (/ConfigurationRepositoryReport, только чтение) — текст файла отчёта."""
+    from onec_metadata.apply import dumpload
+
+    workdir = workdir or _point_sync_workdir()
+    r.makedirs(workdir)
+    run_id = uuid.uuid4().hex[:8]
+    report = workdir + rf"\repo_report_{run_id}.txt"
+    args = [report] + (["-NBegin", str(from_version)] if from_version else []) + (["-Extension", ext] if ext else [])
+    try:
+        log = workdir + rf"\repo_history_{run_id}.log"
+        dumpload._run_designer(r, base, user, password,
+                               repo_conn(*repo) + " /ConfigurationRepositoryReport", args, log, timeout=1800)
+        text = r.read_text(report)
+        if not text.strip():
+            # нет файла отчёта ≠ нет версий: иначе сбой платформы выглядит как «новых версий нет»
+            raise SystemExit(f"отчёт хранилища не создан; лог: {r.read_text(log).strip()[:500]}")
+        return text
+    finally:
+        r.remove(report)
+
+
+_REPORT_NAMES = {"Пользователь:": "user", "Дата создания:": "date", "Время создания:": "time",
+                 "Версия конфигурации:": "cfg_version", "Комментарий:": "comment"}
+_REPORT_KINDS = {"Добавлены:": "+", "Изменены:": "~", "Удалены:": "-"}
+
+
+def parse_repo_report(text: str) -> list:
+    """Версии из отчёта хранилища (внутренний текст табличного документа: ячейки {"#","…"}).
+    Версия: {ver:int, user, date, time, comment, objects:[(вид +|~|-, имя)]}. Метки — русский интерфейс."""
+    import re
+    cells = [m.group(1).replace('""', '"') for m in re.finditer(r'\{"#","((?:[^"]|"")*)"\}', text)]
+    out, cur, field, kind = [], None, None, None
+    for c in cells:
+        if c == "Версия:":
+            cur = {"ver": None, "user": "", "date": "", "time": "", "comment": "", "objects": []}
+            out.append(cur)
+            field, kind = "ver", None
+        elif cur is None:
+            continue
+        elif c in _REPORT_NAMES:
+            field, kind = _REPORT_NAMES[c], None
+        elif c in _REPORT_KINDS:
+            field, kind = None, _REPORT_KINDS[c]
+        elif kind:
+            cur["objects"].append((kind, c))
+        elif field == "ver":
+            cur["ver"] = int(c) if c.strip().isdigit() else None
+            field = None
+        elif field:
+            cur[field] = c
+            field = None
+    return out
+
+
+def _version_dt(v):
+    from datetime import datetime
+    try:
+        return datetime.strptime(f"{v['date']} {v['time']}".strip(), "%d.%m.%Y %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def check_versions(versions, ticket_re=r"[A-Z][A-Z0-9]+-\d+", approved=None, mass=100) -> dict:
+    """Проверки пачки версий: без комментария, без номера задачи, удаления, один объект у разных
+    авторов, сверка с одобренным списком задач. Возвращает {tickets, findings}."""
+    import re
+    rx = re.compile(ticket_re)
+    findings, tickets, touched = [], {}, {}
+    for v in versions:
+        ks = sorted(set(rx.findall(v["comment"] or "")))
+        v["tickets"] = ks
+        for k in ks:
+            tickets.setdefault(k, []).append(v["ver"])
+        if not (v["comment"] or "").strip():
+            findings.append(f"v{v['ver']} ({v['user']}): пустой комментарий")
+        elif not ks:
+            findings.append(f"v{v['ver']} ({v['user']}): в комментарии нет номера задачи")
+        deleted = [n for k, n in v["objects"] if k == "-"]
+        if deleted:
+            findings.append(f"v{v['ver']} ({v['user']}): удалены объекты: {', '.join(deleted)}")
+        if len(v["objects"]) >= mass:
+            # создание хранилища / массовое обновление: пересекается со всем, сигнала не даёт
+            findings.append(f"v{v['ver']} ({v['user']}): массовая версия, объектов {len(v['objects'])} "
+                            "— в проверку пересечений не включена")
+            continue
+        for _, n in v["objects"]:
+            touched.setdefault(n, []).append(v)
+    for name, vs in sorted(touched.items()):
+        if len({x["user"] for x in vs}) > 1:
+            who = ", ".join(f"v{x['ver']} {x['user']}" for x in vs)
+            findings.append(f"{name}: разные авторы в {len(vs)} версиях ({who}) — проверить, что правки не затёрли друг друга")
+    if approved is not None:
+        approved = set(approved)
+        for k in sorted(set(tickets) - approved):
+            findings.append(f"{k}: помещено (v{', v'.join(map(str, tickets[k]))}), но нет в одобренном списке")
+        for k in sorted(approved - set(tickets)):
+            findings.append(f"{k}: в одобренном списке, но в хранилище за период версий нет")
+    return {"tickets": tickets, "findings": findings}
+
+
+def history_markdown(versions, checked, title) -> str:
+    """Описание пачки версий для человека: проверки, сводка по задачам, версии с объектами."""
+    lines = [f"# {title}", ""]
+    if not versions:
+        return "\n".join(lines + ["Новых версий нет.", ""])
+    lines += [f"Версий: {len(versions)} (v{versions[0]['ver']}–v{versions[-1]['ver']}), "
+              f"{versions[0]['date']} — {versions[-1]['date']}.", "", "## Проверки", ""]
+    lines += [f"- {f}" for f in checked["findings"]] or ["- замечаний нет"]
+    lines += ["", "## По задачам", "", "| Задача | Версии | Авторы |", "|---|---|---|"]
+    by_ver = {v["ver"]: v for v in versions}
+    for k, vs in sorted(checked["tickets"].items()):
+        authors = ", ".join(sorted({by_ver[n]["user"] for n in vs}))
+        lines.append(f"| {k} | {', '.join(f'v{n}' for n in vs)} | {authors} |")
+    lines += ["", "## Версии", ""]
+    for v in versions:
+        comment = " / ".join((v["comment"] or "—").splitlines())
+        lines += [f"### v{v['ver']} — {v['user']}, {v['date']} {v['time']}", "", comment, ""]
+        lines += [f"- `{k}` {n}" for k, n in v["objects"]] + [""]
+    return "\n".join(lines)
+
+
+def _marks_file() -> Path:
+    return Path(os.environ.get("ONEC_REPO_MARKS") or Path.home() / ".onec_repo_marks.json")
+
+
+def _read_marks() -> dict:
+    import json
+    try:
+        return json.loads(_marks_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def read_mark(base, ext=None):
+    """Последняя просмотренная версия хранилища для базы (и расширения) — отметка `history --mark`."""
+    return _read_marks().get(f"{base}|{ext or ''}")
+
+
+def save_mark(base, ext, version):
+    import json
+    data = _read_marks()
+    data[f"{base}|{ext or ''}"] = version
+    _marks_file().write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _repo_history(a, r, user, password, repo):
+    from datetime import datetime
+    mark = read_mark(a.base, a.ext)
+    from_version = a.from_version or (mark + 1 if mark is not None and not a.since else None)
+    text = repo_report(r, a.base, user, password, repo, a.ext, from_version)
+    versions = parse_repo_report(text)
+    if not versions and not from_version and text.strip():  # после отметки пусто — норма, а вся история пустой не бывает
+        raise SystemExit("отчёт хранилища получен, но версии не распознаны (ожидается русский интерфейс платформы)")
+    if from_version:
+        versions = [v for v in versions if v["ver"] is None or v["ver"] >= from_version]
+    if a.since:
+        since = datetime.strptime(a.since, "%d.%m.%Y")
+        versions = [v for v in versions if (_version_dt(v) or since) >= since]
+    approved = None
+    if a.approved:
+        approved = [s.strip() for s in Path(a.approved).read_text(encoding="utf-8-sig").splitlines() if s.strip()]
+    checked = check_versions(versions, a.ticket_re, approved)
+    start = f"с v{from_version}" if from_version else (f"с {a.since}" if a.since else "вся история")
+    md = history_markdown(versions, checked, f"Хранилище {a.base}{' -Extension ' + a.ext if a.ext else ''}: {start}")
+    if a.md:
+        Path(a.md).write_text(md, encoding="utf-8")
+        print(f"[ok] описание: {a.md}")
+    print(md)
+    if a.mark and versions and versions[-1]["ver"]:
+        save_mark(a.base, a.ext, versions[-1]["ver"])
+        print(f"[ok] отметка: v{versions[-1]['ver']} ({_marks_file()})")
+
+
 def update_db(r, base, user, password, ext=None, workdir=None):
     """UpdateDBCfg ЧЕРЕЗ RUNNER. Порядок ключей важен: действие последним перед /Out, без chcp
     (иначе «Пользователь ИБ не идентифицирован» при верных кредах) — так собирает designer_cmd."""
@@ -328,7 +507,15 @@ def main(argv=None):
     p.add_argument("--src", required=True, help="каталог исходников расширения (Configuration.xml внутри)")
     p.add_argument("--contour", help="ключ пароля ONEC_IB_PASS_<КЛЮЧ>")
     p = sub.add_parser("repo", parents=[common], help="хранилище: update | lock | unlock | commit")
-    p.add_argument("op", choices=["update", "lock", "unlock", "commit"])
+    p.add_argument("op", choices=["update", "lock", "unlock", "commit", "history"])
+    p.add_argument("--from", dest="from_version", type=int,
+                   help="history: с номера версии (по умолчанию — после отметки --mark, иначе вся история)")
+    p.add_argument("--since", help="history: с даты ДД.ММ.ГГГГ")
+    p.add_argument("--md", help="history: записать описание в markdown-файл")
+    p.add_argument("--approved", help="history: файл одобренных задач (по одной в строке) для сверки")
+    p.add_argument("--ticket-re", default=r"[A-Z][A-Z0-9]+-\d+", help="history: шаблон номера задачи в комментарии")
+    p.add_argument("--mark", action="store_true",
+                   help="history: запомнить последнюю версию как просмотренную (следующий history — после неё)")
     p.add_argument("--repo-key", help="ключ ONEC_REPO_PATH_/USER_/PASS_<КЛЮЧ> (по умолчанию --contour)")
     p.add_argument("--objects", help="полные имена через запятую: ОбщийМодуль.X,Справочник.Y (lock/unlock/commit)")
     p.add_argument("--comment", help="комментарий помещения (commit)")
@@ -359,6 +546,9 @@ def main(argv=None):
         # Нужна кириллица — передавать через файл-сценарий на хосте.
         if a.host and a.comment and not a.comment.isascii():
             raise SystemExit("repo commit --host: комментарий только ASCII (номер тикета), кириллица по ssh бьётся")
+        if a.op == "history":
+            _repo_history(a, r, user, password, (path, ruser, rpass))
+            return
         objects = [o.strip() for o in (a.objects or "").split(",") if o.strip()] or None
         run_repo(r, a.base, user, password, (path, ruser, rpass), a.op, a.ext, objects,
                  a.comment, a.force)
