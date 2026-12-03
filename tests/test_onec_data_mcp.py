@@ -300,6 +300,25 @@ def test_health(base):
     assert res["session_user"] == "manager" and res["privileged_allowed"] is True
 
 
+def test_health_only_returns_documented_fields(base, monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "_http", lambda *args: (200, {
+        "version": "0.1.0", "session_user": "manager", "privileged_allowed": True,
+        "password": "synthetic-password", "notes": {"value": "synthetic-private-data"},
+    }))
+    assert mod.debug_health(user="manager") == {
+        "user": "manager", "version": "0.1.0", "session_user": "manager",
+        "privileged_allowed": True,
+    }
+
+
+def test_health_rejects_unstructured_success_body(base, monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "_http", lambda *args: (200, "synthetic-private-data"))
+    assert "error" in mod.debug_health(user="manager")
+    assert "synthetic-private-data" not in repr(mod.debug_health(user="manager"))
+
+
 # ── RLS-матрица ───────────────────────────────────────────────────────────────
 
 def test_rls_probe_query(base):

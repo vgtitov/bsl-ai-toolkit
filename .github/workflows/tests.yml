@@ -22,3 +22,11 @@ jobs:
         # Зависимости движка/тестов: lxml (правки XML метаданных), openpyxl/xlrd (storage_map), mcp, pytest.
         # mcp<2: релиз mcp 2.0.0 убрал mcp.server.fastmcp, на который завязаны серверы; держим 1.x до миграции.
         run: uv run --no-project --with "mcp<2" --with pytest --with lxml --with openpyxl --with xlrd pytest tests/ -q
+
+      - name: Check generated configs and the OpenCode adapter
+        run: |
+          sh build.sh claude
+          sh build.sh gemini
+          sh build.sh opencode
+          git diff --exit-code -- AGENTS.md CLAUDE.md GEMINI.md .claude
+          node --test tests/test_opencode_adapter.mjs

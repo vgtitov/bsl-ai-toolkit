@@ -513,9 +513,9 @@ def debug_health(user="") -> dict:
     if status != 200:
         return _err(status, data, "ai_debug/health")
     if not isinstance(data, dict):
-        return {"user": alias, "raw": str(data)[:2000]}
-    data.setdefault("user", alias)  # единый служебный ключ 'user' (как у прочих L3)
-    return data
+        return {"user": alias, "error": "ai_debug/health: ожидался JSON-объект"}
+    fields = ("version", "session_user", "privileged_allowed", "methods_whitelist", "max_rows")
+    return {"user": alias, **mask_deep({key: data[key] for key in fields if key in data})}
 
 
 # ── RLS-матрица ───────────────────────────────────────────────────────────────

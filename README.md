@@ -9,7 +9,7 @@
 Набор **правил, скиллов и MCP-серверов** для разработки на **1С:Предприятие 8.3 (BSL)** с ИИ-агентом. Агент ищет по
 коду вашей конфигурации и расширений, получает диагностики BSL Language Server после каждой правки и меняет метаданные
 (формы, СКД, реквизиты) детерминированным движком с проверкой в тестовой базе. Эталонная реализация — Claude Code;
-Cursor, Copilot, Gemini CLI, Codex, Cline, Windsurf и Aider подключаются адаптерами из общего ядра. Лицензия MIT,
+OpenCode, Cursor, Copilot, Gemini CLI, Codex, Cline, Windsurf и Aider подключаются адаптерами из общего ядра. Лицензия MIT,
 привязки к конкретной организации нет.
 
 ## Быстрый старт
@@ -137,7 +137,8 @@ bsl-ai-toolkit/
 
 ## Поддерживаемые агенты и провайдеры
 Toolkit **agent-agnostic и provider-agnostic**. Основные агенты — **Claude Code** (Sonnet 4.5 — лучший по BSL) и **Cursor**;
-плюс **Codex, Gemini CLI, Copilot, Cline, Windsurf, Aider, Kiro, Roo Code** через `adapters/` + `build.sh`. Правило простое:
+плюс **OpenCode, Codex, Gemini CLI, Copilot, Cline, Windsurf, Aider, Kiro, Roo Code** через `adapters/` + `build.sh`.
+[Подключение OpenCode](adapters/README.md#opencode). Правило простое:
 любой агент, который читает правила (в стиле AGENTS.md / steering) и поддерживает MCP, работает с toolkit. Доступ к LLM из РФ ограничен
 (`unsupported_region`) — подключение через прокси-обёртку API / RU-VDS + свой прокси / VPN на роутере; отечественные
 (GigaChat, YandexGPT) и self-host китайских — как fallback. Toolkit не диктует провайдера — настройку доступа задаёшь на
