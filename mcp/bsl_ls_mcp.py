@@ -1,4 +1,5 @@
 # /// script
+# requires-python = ">=3.10"
 # dependencies = ["mcp<2"]  # mcp 2.0.0 убрал mcp.server.fastmcp
 # ///
 """MCP-сервер bsl-ls — диагностики BSL Language Server (синтаксис + стандарты ИТС) поверх

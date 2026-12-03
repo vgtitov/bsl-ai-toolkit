@@ -300,6 +300,25 @@ def test_health(base):
     assert res["session_user"] == "manager" and res["privileged_allowed"] is True
 
 
+def test_health_only_returns_documented_fields(base, monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "_http", lambda *args: (200, {
+        "version": "0.1.0", "session_user": "manager", "privileged_allowed": True,
+        "password": "synthetic-password", "notes": {"value": "synthetic-private-data"},
+    }))
+    assert mod.debug_health(user="manager") == {
+        "user": "manager", "version": "0.1.0", "session_user": "manager",
+        "privileged_allowed": True,
+    }
+
+
+def test_health_rejects_unstructured_success_body(base, monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "_http", lambda *args: (200, "synthetic-private-data"))
+    assert "error" in mod.debug_health(user="manager")
+    assert "synthetic-private-data" not in repr(mod.debug_health(user="manager"))
+
+
 # ── RLS-матрица ───────────────────────────────────────────────────────────────
 
 def test_rls_probe_query(base):
@@ -498,3 +517,68 @@ def test_garbage_max_rows_env_no_crash(base, monkeypatch):
     mod = _load()
     res = mod.odata_read("Catalog_Номенклатура")
     assert res.get("fetched") == 3  # фолбэк на дефолт, без ValueError
+
+
+@pytest.mark.parametrize(("call", "argument"), [
+    ("debug_query", "ВЫБРАТЬ 1"),
+    ("debug_report", "Остатки"),
+    ("debug_settings", "constants"),
+    ("debug_call", "ЦеныСервер.ЦенаНоменклатуры"),
+])
+def test_debug_post_masks_entire_response(base, monkeypatch, call, argument):
+    payload = {
+        "Пароль": "fictional-value",
+        "diagnostic": {"Телефон": "fictional-value"},
+        "rows": [["fixture@example.invalid", 12]],
+        "user": "server-supplied-name",
+        "mode": "server-supplied-mode",
+    }
+    monkeypatch.setattr(Mock1C, "do_POST", lambda self: self._send(200, payload))
+    result = getattr(_load(), call)(argument, user="manager")
+    assert result == {
+        "Пароль": "***",
+        "diagnostic": {"Телефон": "***"},
+        "rows": [["***", 12]],
+        "user": "manager",
+        "mode": "user",
+    }
+
+
+@pytest.mark.parametrize("payload", [
+    "fictional-value",
+    ["fictional-value"],
+    {"error": "fictional-value"},
+    {"rows": {"Value": "fictional-value"}},
+])
+def test_query_returns_local_error_for_invalid_response(base, monkeypatch, payload):
+    monkeypatch.setattr(Mock1C, "do_POST", lambda self: self._send(200, payload))
+    result = _load().debug_query("ВЫБРАТЬ 1")
+    assert "error" in result
+    assert "raw" not in result
+    assert "fictional-value" not in json.dumps(result)
+
+
+def test_odata_masks_array_rows(base, monkeypatch):
+    payload = {"value": [["fixture@example.invalid", {"Телефон": "fictional-value"}, 12]]}
+    monkeypatch.setattr(Mock1C, "do_GET", lambda self: self._send(200, payload))
+    assert _load().odata_read("Catalog_Номенклатура")["rows"] == [["***", {"Телефон": "***"}, 12]]
+
+
+def test_http_redirect_only_forwards_basic_auth_on_same_origin(base, monkeypatch):
+    port = base.server_address[1]
+    destinations = {"/same": "/final", "/other": f"http://localhost:{port}/final"}
+
+    def get(self):
+        if self.path in destinations:
+            self.send_response(302)
+            self.send_header("Location", destinations[self.path])
+            self.end_headers()
+        else:
+            self._send(200, {"authenticated": self.headers.get("Authorization") is not None})
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr(Mock1C, "do_GET", get)
+    mod = _load()
+    origin = f"http://127.0.0.1:{port}"
+    assert mod._http("GET", origin + "/same", "fixture", "example") == (200, {"authenticated": True})
+    assert mod._http("GET", origin + "/other", "fixture", "example") == (200, {"authenticated": False})

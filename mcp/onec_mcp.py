@@ -1,4 +1,5 @@
 # /// script
+# requires-python = ">=3.10"
 # dependencies = ["mcp<2"]  # mcp 2.0.0 убрал mcp.server.fastmcp
 # ///
 """MCP-сервер чтения кода 1С — точный контекст по РЕАЛЬНОМУ коду, чтобы AI не гадал.
