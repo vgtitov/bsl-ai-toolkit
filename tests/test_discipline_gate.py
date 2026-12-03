@@ -35,20 +35,20 @@ def say(text):
 def test_decide():
     edit = tool("Edit", file_path="src/CommonModules/Мой/Ext/Module.bsl")
     # код без проверки
-    assert dg.decide(dg.current_turn([user("поправь"), edit, result(), say("Готово")])) == dg.MSG_CODE
+    assert dg.decide(dg.current_turn([user("поправь"), edit, result(), say("Готово")])).startswith(dg.MSG_CODE)
     # код и BSL LS
     turn = [user("поправь"), edit, result(), tool("Bash", command="python scripts/bsl_guard.py x.bsl"),
             result(), say("Готово, проверка прошла")]
     assert dg.decide(dg.current_turn(turn)) == ""
     # проверка из ПРОШЛОГО хода не засчитывается
     old = [user("раньше"), tool("Bash", command="pytest -q"), result(), say("ok")]
-    assert dg.decide(dg.current_turn(old + [user("поправь"), edit, result(), say("Готово")])) == dg.MSG_CODE
+    assert dg.decide(dg.current_turn(old + [user("поправь"), edit, result(), say("Готово")])).startswith(dg.MSG_CODE)
     # правка тестов — не код продукта
     assert dg.decide(dg.current_turn([user("x"), tool("Write", file_path="tests/test_a.py"), result(),
                                       say("Готово")])) == ""
     # EDT MCP
     assert dg.decide(dg.current_turn([user("x"), tool("mcp__edt__write_module_source", path="M"), result(),
-                                      say("Сделал")])) == dg.MSG_CODE
+                                      say("Сделал")])).startswith(dg.MSG_CODE)
     # обещание без исполнения
     assert dg.decide(dg.current_turn([user("x"), say("Понял. Сейчас сделаю выгрузку.")])) == dg.MSG_PROMISE
     # обещание, за которым вызов инструмента, — не обещание
@@ -61,7 +61,7 @@ def test_decide():
                                              say("Готово")])) == ""
     # упавшая проверка не засчитывается; каталог test/ у обычного кода — это код
     assert dg.decide(dg.current_turn([user("x"), edit, result(), tool("Bash", _id="p", command="pytest -q"),
-                                      result("p", error=True), say("Готово")])) == dg.MSG_CODE
+                                      result("p", error=True), say("Готово")])).startswith(dg.MSG_CODE)
     assert dg._is_code("src/test/service.py") and not dg._is_code("src/OrderTest.php")
     assert dg._is_code("tools/latest.py") and dg._is_code("Contest.bsl")
     assert not dg._is_code("tests/fixtures/a.bsl") and not dg._is_code("web/cart.spec.ts")
@@ -100,7 +100,7 @@ def _run_hook(transcript, env):
 
 def test_modes():
     bad = [user("x"), tool("Edit", file_path="a.bsl"), result(), say("Готово")]
-    assert json.loads(_run_hook(bad, {"AI_TOOLKIT_DISCIPLINE": "warn"})) == {"systemMessage": dg.MSG_CODE}
+    assert json.loads(_run_hook(bad, {"AI_TOOLKIT_DISCIPLINE": "warn"})) == {"systemMessage": dg.MSG_CODE + " Для этих файлов: 1С: BSL LS или bsl_guard, смоук."}
     assert json.loads(_run_hook(bad, {"AI_TOOLKIT_DISCIPLINE": "enforce"}))["decision"] == "block"
     assert _run_hook(bad, {"AI_TOOLKIT_DISCIPLINE": "off"}) == ""
 
