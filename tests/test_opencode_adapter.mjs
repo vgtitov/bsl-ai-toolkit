@@ -45,3 +45,15 @@ test("refuses a read of an env file before the tool executes", async () => {
     args: { filePath: "/synthetic/.env" },
   }), /\.env/);
 });
+
+test("refuses the guarded tool when the guard cannot be launched", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "toolkit-opencode-"));
+  try {
+    const hooks = await plugin.server({ directory }, { workspace: directory, toolkit: directory });
+    await assert.rejects(hooks["tool.execute.before"]({ tool: "read" }, {
+      args: { filePath: "file.txt" },
+    }), /pretool_guard\.py/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -40,19 +40,28 @@ function runHook(toolkit, workspace, name, args, input, timeout) {
   if (!existsSync(script)) return {};
   const uv = ["uv", "run", "--quiet", "--no-project", "--python", "3.12", "python"];
   const runtimes = process.platform === "win32" ? [uv, ["python"]] : [["python3"], ["python"], uv];
+  const deadline = Date.now() + timeout;
+  let result = {};
   for (const [command, ...prefix] of runtimes) {
-    const result = spawnSync(command, [...prefix, script, ...args], {
-      cwd: workspace, input, timeout, encoding: "utf8", windowsHide: true,
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    result = spawnSync(command, [...prefix, script, ...args], {
+      cwd: workspace, input, timeout: remaining, encoding: "utf8", windowsHide: true,
     });
-    if (result.error?.code !== "ENOENT") return result;
+    if (result.status === 0 || result.status === 2) break;
   }
-  return {};
+  return result;
 }
 
 async function toolkitPlugin({ directory }, { workspace = root, toolkit = root } = {}) {
   let startup;
   return {
     config: async (config) => {
+      const skills = join(workspace, "core", "skills");
+      if (existsSync(skills)) {
+        config.skills ??= {};
+        config.skills.paths = [...new Set([...(config.skills.paths ?? []), skills])];
+      }
       const claudeRules = join(workspace, "CLAUDE.md");
       if (existsSync(claudeRules) && !readFileSync(claudeRules, "utf8").trimStart().startsWith("@AGENTS.md")) {
         config.instructions = [...new Set([...(config.instructions ?? []), claudeRules])];
@@ -81,6 +90,7 @@ async function toolkitPlugin({ directory }, { workspace = root, toolkit = root }
         tool_name: names[tool], tool_input: toolInput,
       }), 30_000);
       if (result.status === 2) throw new Error(result.stderr.trim() || "PreToolUse отклонил вызов");
+      if (result.status !== 0) throw new Error("OpenCode: не удалось запустить pretool_guard.py. Проверьте Toolkit и Python или uv.");
     },
     "tool.execute.after": async ({ tool, args }, output) => {
       const paths = tool === "apply_patch"
