@@ -261,7 +261,7 @@ def test_delete_refuses_with_references_then_restores_manifest(tmp_path, fmt):
     cm = obj.add(src, "CommonModule", "Работа", {}, context="server")
     module = cm.parent / "Module.bsl" if fmt == "edt" else cm.parent / "Работа" / "Ext" / "Module.bsl"
     module.parent.mkdir(parents=True, exist_ok=True)
-    module.write_text("Функция Т()\n\tВозврат Справочники.Товары.ПустаяСсылка();\nКонецФункции\n", encoding="utf-8")
+    module.write_text("Функция Т()\n\tВозврат Справочники . Товары . ПустаяСсылка();\nКонецФункции\n", encoding="utf-8")
     with pytest.raises(OpPreconditionError, match="Module.bsl:2"):
         obj.delete(src, "Catalog.Товары")
     module.write_text("Процедура Т()\nКонецПроцедуры\n", encoding="utf-8")

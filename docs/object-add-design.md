@@ -5,10 +5,10 @@
 можно создать в конфигураторе или EDT, в обоих форматах (Конфигуратор `*.xml`, EDT `*.mdo`); человеку
 остаётся проверить результат в IDE, а не создавать объект руками.
 
-## 1. Факты из корпуса (ERP 2.5.14.82 + два расширения, EDT-выгрузки)
+## 1. Структура выгрузок EDT (ERP 2.5.14.82 и расширения)
 
-- **Видов верхнего уровня в типовой — 39** (Catalogs 435, CommonModules 1579, InformationRegisters 454, …,
-  WSReferences 1). В расширениях встречаются собственные и заимствованные почти всех ссылочных видов.
+- **Виды верхнего уровня** включают `Catalog`, `CommonModule`, `InformationRegister` и `WSReference`.
+  В расширениях встречаются собственные и заимствованные объекты этих видов.
 - **Собственный объект EDT:** `uuid`, `producedTypes` (у регистра сведений — selection/list/manager/
   recordSet/recordKey/record/recordManager), `name`, `synonym` по языкам, свойства. `objectBelonging` нет.
 - **Заимствованный объект EDT:** свой `uuid`, атрибут корня `extendedConfigurationObject="<uuid типового>"`,

@@ -405,10 +405,10 @@ def _report(*versions):
 
 def test_parse_repo_report_versions_and_objects():
     m = _load()
-    text = _report((7, "Иванов", "30.11.2026", "9:05:01", 'DEV1C-1 "кавычки"',
+    text = _report((7, "Автор А", "30.11.2026", "9:05:01", 'DEMO-1 "кавычки"',
                     {"Изменены:": ["ОбщийМодуль.А"], "Удалены:": ["Справочник.Б"]}))
     [v] = m.parse_repo_report(text)
-    assert (v["ver"], v["user"], v["comment"]) == (7, "Иванов", 'DEV1C-1 "кавычки"')
+    assert (v["ver"], v["user"], v["comment"]) == (7, "Автор А", 'DEMO-1 "кавычки"')
     assert v["objects"] == [("~", "ОбщийМодуль.А"), ("-", "Справочник.Б")]
     assert m._version_dt(v).hour == 9
 
@@ -416,28 +416,28 @@ def test_parse_repo_report_versions_and_objects():
 def test_check_versions_findings():
     m = _load()
     vs = m.parse_repo_report(_report(
-        (1, "Админ", "20.11.2026", "10:00:00", "", {"Добавлены:": [f"О.{i}" for i in range(150)]}),
-        (2, "Иванов", "21.11.2026", "10:00:00", "DEV1C-1", {"Изменены:": ["ОбщийМодуль.А"]}),
-        (3, "Иванов", "21.11.2026", "11:00:00", "DEV1C-1 доп", {"Изменены:": ["ОбщийМодуль.А"]}),
-        (4, "Петров", "22.11.2026", "10:00:00", "без номера", {"Изменены:": ["ОбщийМодуль.Б"]}),
-        (5, "Петров", "22.11.2026", "11:00:00", "DEV1C-2", {"Изменены:": ["ОбщийМодуль.Б"],
+        (1, "Автор Г", "20.11.2026", "10:00:00", "", {"Добавлены:": [f"О.{i}" for i in range(150)]}),
+        (2, "Автор А", "21.11.2026", "10:00:00", "DEMO-1", {"Изменены:": ["ОбщийМодуль.А"]}),
+        (3, "Автор А", "21.11.2026", "11:00:00", "DEMO-1 доп", {"Изменены:": ["ОбщийМодуль.А"]}),
+        (4, "Автор Б", "22.11.2026", "10:00:00", "без номера", {"Изменены:": ["ОбщийМодуль.Б"]}),
+        (5, "Автор Б", "22.11.2026", "11:00:00", "DEMO-2", {"Изменены:": ["ОбщийМодуль.Б"],
                                                           "Удалены:": ["Справочник.В"]}),
-        (6, "Сидоров", "23.11.2026", "10:00:00", "DEV1C-3", {"Изменены:": ["ОбщийМодуль.Б"]}),
+        (6, "Автор В", "23.11.2026", "10:00:00", "DEMO-3", {"Изменены:": ["ОбщийМодуль.Б"]}),
     ))
-    got = m.check_versions(vs, approved=["DEV1C-1", "DEV1C-3", "DEV1C-9"])
+    got = m.check_versions(vs, approved=["DEMO-1", "DEMO-3", "DEMO-9"])
     f = "\n".join(got["findings"])
-    assert "v1 (Админ): пустой комментарий" in f
+    assert "v1 (Автор Г): пустой комментарий" in f
     assert "массовая версия, объектов 150" in f and "О.1:" not in f      # v1 не пересекается со всеми
-    assert "v4 (Петров): в комментарии нет номера задачи" in f
+    assert "v4 (Автор Б): в комментарии нет номера задачи" in f
     assert "удалены объекты: Справочник.В" in f
     assert "ОбщийМодуль.Б: разные авторы в 3 версиях" in f
     assert "ОбщийМодуль.А" not in f                                       # один автор подряд — норма
-    assert "DEV1C-2: помещено (v5), но нет в одобренном списке" in f
-    assert "DEV1C-9: в одобренном списке, но в хранилище за период версий нет" in f
-    assert got["tickets"]["DEV1C-1"] == [2, 3]
-    md = m.history_markdown(vs, got, "КЗ")
-    assert "| DEV1C-1 | v2, v3 | Иванов |" in md and "### v6 — Сидоров" in md
-    assert "Новых версий нет" in m.history_markdown([], {"tickets": {}, "findings": []}, "КЗ")
+    assert "DEMO-2: помещено (v5), но нет в одобренном списке" in f
+    assert "DEMO-9: в одобренном списке, но в хранилище за период версий нет" in f
+    assert got["tickets"]["DEMO-1"] == [2, 3]
+    md = m.history_markdown(vs, got, "Демо")
+    assert "| DEMO-1 | v2, v3 | Автор А |" in md and "### v6 — Автор В" in md
+    assert "Новых версий нет" in m.history_markdown([], {"tickets": {}, "findings": []}, "Демо")
 
 
 def test_repo_marks_roundtrip(tmp_path, monkeypatch):
@@ -521,7 +521,7 @@ def test_repo_failure_message_does_not_leak_repo_password(monkeypatch):
 
     monkeypatch.setattr("onec_metadata.apply.dumpload._put_text", lambda *a: None)
     with pytest.raises(ApplyError) as e:
-        m.run_repo(_FailRunner(), r"srv\Base", "u", "ib-secret", (r"tcp://h/erp", "Иванов", "repo-secret"),
+        m.run_repo(_FailRunner(), r"srv\Base", "u", "ib-secret", (r"tcp://example.test/repository", "Автор А", "repo-secret"),
                    "lock", objects=["CommonModule.Example"], workdir=r"C:\w")
     assert "repo-secret" not in str(e.value) and "ib-secret" not in str(e.value)
     assert "/ConfigurationRepositoryLock" in str(e.value)

@@ -464,7 +464,7 @@ def references(p: Project, kind: str, name: str, code: bool = True, limit: int =
     """Упоминания объекта в проекте вне его собственных файлов и манифеста: «файл:строка»."""
     ru_alts = RU[kind][1]
     alts = [f"{kind}\\w*", *ru_alts]
-    rx = re.compile(rf"(?<![\w.])(?:{'|'.join(alts)})\.{re.escape(name)}(?!\w)", re.I)
+    rx = re.compile(rf"(?<![\w.])(?:{'|'.join(alts)})\s*\.\s*{re.escape(name)}(?!\w)", re.I)
     bare = re.compile(rf"(?<![\w.]){re.escape(name)}\s*\.", re.I) if kind == "CommonModule" else None
     own = [x.resolve() for x in p.object_paths(kind, name)]
     hits = []
