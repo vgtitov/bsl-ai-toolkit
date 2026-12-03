@@ -9,7 +9,7 @@
 Набор **правил, скиллов и MCP-серверов** для разработки на **1С:Предприятие 8.3 (BSL)** с ИИ-агентом. Агент ищет по
 коду вашей конфигурации и расширений, получает диагностики BSL Language Server после каждой правки и меняет метаданные
 (формы, СКД, реквизиты) детерминированным движком с проверкой в тестовой базе. Эталонная реализация — Claude Code;
-Cursor, Copilot, Gemini CLI, Codex, Cline, Windsurf и Aider подключаются адаптерами из общего ядра. Лицензия MIT,
+OpenCode, Cursor, Copilot, Gemini CLI, Codex, Cline, Windsurf и Aider подключаются адаптерами из общего ядра. Лицензия MIT,
 привязки к конкретной организации нет.
 
 ## Быстрый старт
@@ -52,7 +52,8 @@ git clone https://github.com/vgtitov/bsl-ai-toolkit ; cd bsl-ai-toolkit
 - **`onec_metadata`** — детерминированная **byte-perfect** правка метаданных (Конфигуратор-XML + EDT `.mdo`/`.dcs`) с
   **round-trip verify** (загрузка в ТЕСТ-базу платформой + повторная выгрузка = ровно целевой дифф). Это закрывает тот самый
   «последний рубеж», который остальные обходят. Оформление управляемых форм (`1c-meta form set-style`, `form lint`) —
-  в свойствах формы, порядок свойств выведен из корпуса реальных форм (`scripts/learn_*_form_*.py`);
+  в свойствах формы, порядок свойств выведен из корпуса реальных форм (`scripts/learn_*_form_*.py`). Объект целиком
+  (`1c-meta object add|adopt|delete`) — по эталону, снятому у самого EDT (`scripts/learn_object_templates.py`);
 - **`onec-ops`** — эксплуатация и производительность (ТЖ, план запроса, APDEX, Zabbix/Prometheus): agentic SWE, а не только кодинг;
 - **`onec-data`** — доступ к данным живой ИБ read-only под исследуемым пользователем (честный RLS, маскирование ПДн).
 
@@ -88,12 +89,12 @@ bsl-ai-toolkit/
 │   ├── skills/                 # SKILL.md × 8: 1c-dev · 1c-analyst · 1c-metadata · 1c-admin-devops · 1c-dba · 1c-expert · 1c-tester · 1c-estimation
 │   └── mcp/servers.json        # профиль MCP: onec-code · bsl-ls · onec-ops · onec-data (пути/креды через env)
 ├── adapters/                   # тонкие адаптеры под агентов (claude — эталон; codex/gemini — фолбэк; cursor/copilot/… — rulesync)
-│   ├── claude/                 #   CLAUDE.md (@AGENTS.md) + settings.json (хук bsl_guard)
+│   ├── claude/                 #   CLAUDE.md (@AGENTS.md) + settings.json (хуки bsl_guard, pretool_guard)
 │   └── README.md               #   матрица «агент → файл правил → MCP-конфиг» + провайдеры LLM (РФ/санкции)
 ├── build.sh                    # генерация из core/: CLAUDE.md · AGENTS.md · GEMINI.md · .mcp.json · .claude/  (закоммичены)
 ├── onec_metadata/              # ОС-независимый движок правок метаданных (Конфигуратор-XML + EDT .mdo/.dcs), byte-perfect
 │   └── formats/ · ops/ · apply/ · catalog.py    #  apply-слой (ssh/scp/tar или локально) + round-trip verify в ТЕСТ-базе
-├── bin/1c-meta                 # headless CLI движка (detect/template/scd/attr/child/form)
+├── bin/1c-meta                 # headless CLI движка (detect/template/scd/attr/child/form/object)
 ├── mcp/                        # реализации MCP: onec_mcp.py · bsl_ls_mcp.py · onec_ops_mcp.py · onec_data_mcp.py
 ├── extensions/ai_debug/        # расширение 1С для onec-data: HTTP-сервис (read-only под пользователем, privileged за гейтом)
 ├── config/                     # layers.example.toml (слои/scope) · contours.example.md (карта баз для 1c-analyst)
@@ -137,7 +138,8 @@ bsl-ai-toolkit/
 
 ## Поддерживаемые агенты и провайдеры
 Toolkit **agent-agnostic и provider-agnostic**. Основные агенты — **Claude Code** (Sonnet 4.5 — лучший по BSL) и **Cursor**;
-плюс **Codex, Gemini CLI, Copilot, Cline, Windsurf, Aider, Kiro, Roo Code** через `adapters/` + `build.sh`. Правило простое:
+плюс **OpenCode, Codex, Gemini CLI, Copilot, Cline, Windsurf, Aider, Kiro, Roo Code** через `adapters/` + `build.sh`.
+[Подключение OpenCode](adapters/README.md#opencode). Правило простое:
 любой агент, который читает правила (в стиле AGENTS.md / steering) и поддерживает MCP, работает с toolkit. Доступ к LLM из РФ ограничен
 (`unsupported_region`) — подключение через прокси-обёртку API / RU-VDS + свой прокси / VPN на роутере; отечественные
 (GigaChat, YandexGPT) и self-host китайских — как fallback. Toolkit не диктует провайдера — настройку доступа задаёшь на

@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("file")
 
     bg = sub.add_parser(
-        "bsl-gate", help="гейт производительности BSL (запрос-в-цикле) для дерева")
+        "bsl-gate", help="гейт bsl_guard для дерева (блокирующие находки сверх baseline)")
     bgsub = bg.add_subparsers(dest="bgcmd", required=True)
     bgc = bgsub.add_parser("check", help="exit 1, если есть находки сверх baseline")
     bgc.add_argument("root")
@@ -91,6 +91,26 @@ def build_parser() -> argparse.ArgumentParser:
     sbr = sbsub.add_parser("remove-content")
     sbr.add_argument("file")
     sbr.add_argument("--ref", required=True, help="ссылка объекта вида Тип.Имя")
+
+    ob = sub.add_parser("object", help="создать, заимствовать, удалить объект верхнего уровня (EDT и Конфигуратор)")
+    obsub = ob.add_subparsers(dest="obcmd", required=True)
+    oa = obsub.add_parser("add", help="собственный объект по эталону IDE + строка в манифесте")
+    oa.add_argument("--src", required=True, help="каталог исходников: EDT-проект (src) или выгрузка Конфигуратора")
+    oa.add_argument("--kind", required=True, help="вид: Catalog|Справочник, Document, CommonModule, …")
+    oa.add_argument("--name", required=True)
+    oa.add_argument("--synonym", action="append", default=[], help="ЯЗЫК=ТЕКСТ, можно несколько")
+    oa.add_argument("--context", help="общий модуль: server|server-call|client|client-server|global")
+    oa.add_argument("--privileged", action="store_true", help="общий модуль: привилегированный (с server)")
+    oa.add_argument("--periodicity", help="регистр сведений: Nonperiodical|Second|Day|Month|Quarter|Year|RecorderPosition")
+    oa.add_argument("--write-mode", help="регистр сведений: Independent|RecorderSubordinate")
+    oa.add_argument("--register-type", help="регистр накопления: Balance|Turnovers")
+    oad = obsub.add_parser("adopt", help="заимствовать объект основной конфигурации в расширение")
+    oad.add_argument("--src", required=True, help="каталог исходников расширения")
+    oad.add_argument("--base", required=True, help="каталог исходников основной конфигурации (тот же формат)")
+    oad.add_argument("--ref", required=True, help="Вид.Имя, например Catalog.Валюты")
+    od = obsub.add_parser("delete", help="удалить объект (отказ, если на него есть ссылки)")
+    od.add_argument("--src", required=True)
+    od.add_argument("--ref", required=True, help="Вид.Имя")
 
     sp = sub.add_parser("set-property",
                         help="изменить существующее скалярное свойство объекта/реквизита")
@@ -138,6 +158,8 @@ def build_parser() -> argparse.ArgumentParser:
     fma.add_argument("file", help="путь к Forms/<Имя>/Ext/Form.xml (или Form.form EDT)")
     fma.add_argument("--name", required=True, help="имя реквизита формы")
     fma.add_argument("--type", dest="type_ref", required=True, help="тип реквизита")
+    fma.add_argument("--title", action="append", default=[],
+                     help="ru=Текст (повторяемый; только EDT, Конфигуратор - add-form-attribute)")
     fmt = fmsub.add_parser("set-attribute-type",
                            help="тип СУЩЕСТВУЮЩЕГО реквизита формы, в т.ч. основного (EDT и Конфигуратор)")
     fmt.add_argument("file", help="Forms/<Имя>/Form.form (EDT) или Forms/<Имя>/Ext/Form.xml (Конфигуратор)")
@@ -151,6 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     fmf.add_argument("--data-path", required=True, help="привязка данных, напр. Объект.Артикул")
     fmf.add_argument("--parent", help="контейнер (таблица/группа): поле встаёт внутрь (только EDT Form.form)")
     fmf.add_argument("--position", help="first | last | before:Имя | after:Имя (с --parent)")
+    fmf.add_argument("--checkbox", action="store_true",
+                     help="поле-флажок (CheckBoxField), с --parent (только EDT Form.form)")
     fms = fmsub.add_parser("set-style",
                            help="оформление элемента в свойствах формы (EDT и Конфигуратор)")
     fms.add_argument("file", help="Forms/<Имя>/Form.form (EDT) или Forms/<Имя>/Ext/Form.xml (Конфигуратор)")
@@ -284,6 +308,25 @@ def main() -> None:
         elif ns.cmd == "set-synonym":
             from onec_metadata.ops.synonym import set_synonym
             set_synonym(Path(ns.file), ns.member, ns.text, ns.lang)
+        elif ns.cmd == "object":
+            from onec_metadata.ops import object as obj
+            if ns.obcmd == "add":
+                syn = {}
+                for kv in ns.synonym:
+                    lang, sep, text = kv.partition("=")
+                    if not sep or not lang or lang in syn:
+                        raise OpPreconditionError(f"--synonym '{kv}': ожидается ЯЗЫК=ТЕКСТ, язык один раз")
+                    syn[lang] = text
+                path = obj.add(Path(ns.src), ns.kind, ns.name, syn, context=ns.context, privileged=ns.privileged,
+                               periodicity=ns.periodicity, write_mode=ns.write_mode,
+                               register_type=ns.register_type)
+                print(f"создан: {path}")
+            elif ns.obcmd == "adopt":
+                print(f"заимствован: {obj.adopt(Path(ns.src), Path(ns.base), ns.ref)}")
+            else:
+                for x in obj.delete(Path(ns.src), ns.ref):
+                    print(f"удалён: {x}")
+            print("проверь в IDE: EDT — get_project_errors; Конфигуратор — загрузка в тестовую базу")
         elif ns.cmd == "set-property":
             from onec_metadata.ops.set_property import set_property
             set_property(Path(ns.file), ns.name, ns.value, ns.attribute)
@@ -323,7 +366,7 @@ def main() -> None:
                     fa.set_command_title(Path(ns.file), ns.name, tt)
             elif ns.fmcmd == "add-attribute":
                 from onec_metadata.ops.form import add_attribute as form_add_attr
-                form_add_attr(Path(ns.file), ns.name, ns.type_ref)
+                form_add_attr(Path(ns.file), ns.name, ns.type_ref, dict(x.split("=", 1) for x in ns.title))
             elif ns.fmcmd == "set-attribute-type":
                 from onec_metadata.ops.form import set_attribute_type
                 set_attribute_type(Path(ns.file), ns.name, ns.type_refs)
@@ -391,7 +434,7 @@ def main() -> None:
             else:
                 from onec_metadata.ops.form import add_field as form_add_field
                 form_add_field(Path(ns.file), ns.name, ns.data_path,
-                               parent=ns.parent, position=ns.position)
+                               parent=ns.parent, position=ns.position, checkbox=ns.checkbox)
     except (OpPreconditionError, UnknownFormatError) as e:
         print(f"Ошибка предусловия: {e}", file=sys.stderr)
         sys.exit(2)

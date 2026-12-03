@@ -7,6 +7,7 @@
 |---|---|---|---|
 | **claude** | `CLAUDE.md` (`@AGENTS.md` + спец) | `.mcp.json` (`mcpServers`) | ✅ эталон (полный) |
 | **codex** | `AGENTS.md` (нативно) | `~/.codex/config.toml` (TOML) | ✅ фолбэк (AGENTS.md) |
+| **opencode** | `AGENTS.md` и `SKILL.md` | `.opencode/plugins/onec-toolkit.js` читает профиль MCP | Правила, навыки, MCP, хуки |
 | **gemini** | `GEMINI.md` → AGENTS.md | `.gemini/settings.json` (`mcpServers`) | ✅ фолбэк (симлинк) |
 | **cursor** | `.cursor/rules/*.mdc` | `.cursor/mcp.json` (`mcpServers`) | ⚙️ через rulesync |
 | **copilot** | `.github/copilot-instructions.md` | `.vscode/mcp.json` (**`servers`**) | ⚙️ через rulesync |
@@ -22,6 +23,24 @@ Kiro (агентская IDE со встроенным Spec-Driven подход�
 
 Три оси переносимости: **AGENTS.md** (правила) + **SKILL.md** (навыки) + **MCP** (инструменты).
 Claude Code НЕ читает AGENTS.md нативно → связка через `@AGENTS.md` в `CLAUDE.md`.
+
+## OpenCode
+
+Поддерживается плагин API OpenCode 1.x, проверяемая версия CLI — 1.19.6. Собери `sh build.sh opencode`
+или `.\build.ps1 opencode` и запусти `opencode` из рабочего каталога. Для отдельного каталога используй
+обычный onboard. Он копирует адаптер и правила, а навыки устанавливает в совместимый каталог Claude Code.
+Запускай из окружения с переменными профиля. `opencode debug skill` показывает навыки, `opencode mcp list`
+показывает статус серверов. Выбор провайдера и вход выполняются средствами OpenCode.
+
+Адаптер читает активный `.mcp.json`, а при его отсутствии — `core/mcp/servers.json`. Поддерживаются stdio, HTTP
+и SSE, включая заголовки и шаблоны `${VAR}` / `${VAR:-default}`. Сервер с незаданной обязательной переменной
+выключается. Явные параметры в `opencode.json(c)` имеют приоритет. Токены оставляй в окружении.
+Для отдельного каталога заданный `ONEC_TOOLKIT_DIR` указывает на скрипты Toolkit.
+
+Плагин показывает подсказки свежести и ментора, вызывает общий pre-tool guard для Bash/Read/Grep
+и общий post-tool guard для правок BSL, EDT и прав. Git-хуки выполняются через Git во всех агентах.
+Смоук установленного адаптера и матрицу запуска проверяй при изменениях в интерфейсах.
+Claude Code UI-плагины, пользовательские Stop-хуки и их разрешения настраиваются отдельно в каждом агенте.
 
 ## Провайдеры LLM (важно для РФ / санкций)
 Toolkit **agent-agnostic и provider-agnostic** — он не привязан к конкретной модели/провайдеру. Практика 2026:

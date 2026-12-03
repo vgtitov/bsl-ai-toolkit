@@ -74,9 +74,13 @@ Say "5/7 Сборка из core/ + профиль .mcp.json, CLAUDE.md, AGENTS.m
 # .mcp.json генерируется из core/mcp/servers.json (для Claude — идентичная копия); в корне репо он не коммитится (локальный).
 & (Join-Path $TeamDir 'build.ps1') claude 2>$null | Out-Null
 $mcpSrc = if (Test-Path (Join-Path $TeamDir '.mcp.json')) { Join-Path $TeamDir '.mcp.json' } else { Join-Path $TeamDir 'core\mcp\servers.json' }
-Copy-Item $mcpSrc (Join-Path $WorkDir '.mcp.json') -Force
-Copy-Item (Join-Path $TeamDir 'AGENTS.md') (Join-Path $WorkDir 'AGENTS.md') -Force -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $TeamDir 'CLAUDE.md') (Join-Path $WorkDir 'CLAUDE.md') -Force
+if ((Resolve-Path $WorkDir).Path -ne (Resolve-Path $TeamDir).Path) {
+  Copy-Item $mcpSrc (Join-Path $WorkDir '.mcp.json') -Force
+  Copy-Item (Join-Path $TeamDir 'AGENTS.md') (Join-Path $WorkDir 'AGENTS.md') -Force
+  Copy-Item (Join-Path $TeamDir 'CLAUDE.md') (Join-Path $WorkDir 'CLAUDE.md') -Force
+  New-Item -ItemType Directory -Force -Path (Join-Path $WorkDir '.opencode\plugins') | Out-Null
+  Copy-Item (Join-Path $TeamDir 'adapters\opencode\onec-toolkit.js') (Join-Path $WorkDir '.opencode\plugins') -Force
+}
 Ok "разложены профиль и правила"
 # Источник onec-code: local по умолчанию; central — если задан ONEC_MCP_URL и центр доступен (подключение — set_token, см. ниже).
 if (Get-Command uv -ErrorAction SilentlyContinue) {
@@ -87,6 +91,7 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
 
 Say "6/7 Переменные окружения (User)"
 [Environment]::SetEnvironmentVariable('ONEC_SRC_DIR', $SrcDir, 'User'); Ok "ONEC_SRC_DIR=$SrcDir (дефолт у каждого свой; хочешь другой — задай ONEC_SRC_DIR заранее или -SrcDir)"
+[Environment]::SetEnvironmentVariable('ONEC_TOOLKIT_DIR', $TeamDir, 'User'); Ok "ONEC_TOOLKIT_DIR=$TeamDir"
 Warn "Все переменные — в .env.example (скопируй в .env и заполни). Полная таблица: docs/mcp-deploy-and-use.md."
 Warn "Для onec-metadata (bin\1c-meta, правки метаданных по SSH): опц. ONEC_1CV8_BIN, ONEC_REMOTE_WORKDIR; нужны ssh/scp/tar (Windows 10+ — из коробки)."
 # Подключение к ЦЕНТРАЛЬНОМУ onec-code (если в вашей команде он развёрнут): URL и токен выдаёт тимлид.

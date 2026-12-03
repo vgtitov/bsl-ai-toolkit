@@ -65,9 +65,16 @@ if [ -f "$SRC_DIR/erp_mcp.py" ]; then rm -f "$SRC_DIR/erp_mcp.py"; ok "удал�
 
 say "5/7 Сборка конфигов из core/ + профиль .mcp.json, CLAUDE.md, AGENTS.md -> $WORKDIR"
 sh "$TEAM_DIR/build.sh" claude >/dev/null 2>&1 || warn "build.sh пропущен (проверь вручную)"
-cp "$TEAM_DIR/.mcp.json" "$WORKDIR/.mcp.json"
-cp "$TEAM_DIR/CLAUDE.md" "$WORKDIR/CLAUDE.md"
-cp "$TEAM_DIR/AGENTS.md" "$WORKDIR/AGENTS.md" 2>/dev/null || true
+opencode_plugin=".opencode/plugins/onec-toolkit.js"
+mkdir -p "$WORKDIR/.opencode/plugins"
+for file in .mcp.json CLAUDE.md AGENTS.md; do
+  if [ ! "$TEAM_DIR/$file" -ef "$WORKDIR/$file" ]; then
+    cp "$TEAM_DIR/$file" "$WORKDIR/$file"
+  fi
+done
+if [ ! "$TEAM_DIR/$opencode_plugin" -ef "$WORKDIR/$opencode_plugin" ]; then
+  cp "$TEAM_DIR/adapters/opencode/onec-toolkit.js" "$WORKDIR/$opencode_plugin"
+fi
 ok "профиль + правила (AGENTS.md + CLAUDE.md, сгенерированы из core/)"
 # Источник onec-code: local по умолчанию; central — если задан ONEC_MCP_URL и центр доступен (подключение — set_token, ниже).
 if command -v uv >/dev/null 2>&1; then
@@ -76,6 +83,7 @@ else warn "uv не найден — switch_source пропущен (onec-code о
 
 say "6/8 Переменные окружения"
 warn "Добавь в ~/.zshrc (или ~/.bashrc): export ONEC_SRC_DIR=\"$SRC_DIR\""
+warn "Для хуков из отдельного рабочего каталога: export ONEC_TOOLKIT_DIR=\"$TEAM_DIR\""
 warn "Все переменные и их назначение — в .env.example (скопируй в .env и заполни под контур). Полная таблица: docs/mcp-deploy-and-use.md."
 warn "Для onec-metadata (bin/1c-meta, правки метаданных по SSH): опц. ONEC_1CV8_BIN и ONEC_REMOTE_WORKDIR; нужны ssh/scp/tar на машине."
 warn "Центральный onec-code (если развёрнут в команде) — подключение одной командой (токен у тимлида): bash scripts/set_token.sh"
