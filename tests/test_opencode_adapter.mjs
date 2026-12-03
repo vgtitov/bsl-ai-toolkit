@@ -38,3 +38,10 @@ test("reports the shared BSL guard findings for a multi-file edit", async () => 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("refuses a read of an env file before the tool executes", async () => {
+  const hooks = await plugin.server({ directory: process.cwd() });
+  await assert.rejects(hooks["tool.execute.before"]({ tool: "read" }, {
+    args: { filePath: "/synthetic/.env" },
+  }), /\.env/);
+});
