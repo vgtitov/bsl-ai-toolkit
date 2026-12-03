@@ -280,6 +280,27 @@ def test_delete_common_module_finds_bare_calls(tmp_path):
         obj.delete(src, "CommonModule.Работа")
 
 
+def test_delete_refuses_when_reference_source_cannot_be_read(tmp_path, monkeypatch):
+    src = project(tmp_path, "edt_base")
+    catalog = obj.add(src, "Catalog", "Товары", SYN)
+    other = obj.add(src, "CommonModule", "Работа", {}, context="server")
+    module = other.parent / "Module.bsl"
+    module.write_text("Ссылка = Справочники.Товары.ПустаяСсылка();\n", encoding="utf-8")
+    manifest = src / "Configuration" / "Configuration.mdo"
+    before = manifest.read_bytes()
+    read_bytes = Path.read_bytes
+
+    def read_or_fail(path):
+        if path == module:
+            raise PermissionError("файл недоступен")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_or_fail)
+    with pytest.raises(OpPreconditionError, match="Работа/Module.bsl"):
+        obj.delete(src, "Catalog.Товары")
+    assert catalog.is_file() and manifest.read_bytes() == before
+
+
 @pytest.mark.parametrize("fmt", ["edt", "cfg"])
 def test_delete_adopted_only_when_bare(tmp_path, fmt):
     base = project(tmp_path, f"{fmt}_base")

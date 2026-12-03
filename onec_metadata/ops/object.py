@@ -478,8 +478,8 @@ def references(p: Project, kind: str, name: str, code: bool = True, limit: int =
             continue
         try:
             text = f.read_bytes().decode("utf-8-sig", errors="replace")
-        except OSError:
-            continue
+        except OSError as e:
+            raise OpPreconditionError(f"не удалось проверить ссылки в {f.relative_to(p.root).as_posix()}: {e}") from e
         for no, line in enumerate(text.splitlines(), 1):
             if rx.search(line) or (bare and f.suffix.lower() == ".bsl" and bare.search(line)):
                 hits.append(f"{f.relative_to(p.root).as_posix()}:{no}")
