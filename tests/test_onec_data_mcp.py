@@ -562,3 +562,23 @@ def test_odata_masks_array_rows(base, monkeypatch):
     payload = {"value": [["fixture@example.invalid", {"Телефон": "fictional-value"}, 12]]}
     monkeypatch.setattr(Mock1C, "do_GET", lambda self: self._send(200, payload))
     assert _load().odata_read("Catalog_Номенклатура")["rows"] == [["***", {"Телефон": "***"}, 12]]
+
+
+def test_http_redirect_only_forwards_basic_auth_on_same_origin(base, monkeypatch):
+    port = base.server_address[1]
+    destinations = {"/same": "/final", "/other": f"http://localhost:{port}/final"}
+
+    def get(self):
+        if self.path in destinations:
+            self.send_response(302)
+            self.send_header("Location", destinations[self.path])
+            self.end_headers()
+        else:
+            self._send(200, {"authenticated": self.headers.get("Authorization") is not None})
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr(Mock1C, "do_GET", get)
+    mod = _load()
+    origin = f"http://127.0.0.1:{port}"
+    assert mod._http("GET", origin + "/same", "fixture", "example") == (200, {"authenticated": True})
+    assert mod._http("GET", origin + "/other", "fixture", "example") == (200, {"authenticated": False})

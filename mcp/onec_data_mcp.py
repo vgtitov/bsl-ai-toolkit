@@ -153,6 +153,27 @@ def _resolve_user(user=""):
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────
 
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, port
+
+
+class _OriginBoundAuthRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            try:
+                same_origin = _origin(req.full_url) == _origin(redirected.full_url)
+            except ValueError as exc:
+                raise urllib.error.URLError("некорректный адрес перенаправления") from exc
+            if not same_origin:
+                redirected.remove_header("Authorization")
+        return redirected
+
+
 def _http(method, url, login, password, body=None, timeout=None):
     """Один HTTP-вызов с Basic-auth. Возвращает (status, data) — data распарсен из JSON,
     иначе сырой текст. Ошибки сети/HTTP не бросаются, а возвращаются кодом+телом."""
@@ -168,7 +189,8 @@ def _http(method, url, login, password, body=None, timeout=None):
         headers["Content-Type"] = "application/json; charset=utf-8"
     req = urllib.request.Request(url, data=payload, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(_OriginBoundAuthRedirect())
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status = resp.status
     except urllib.error.HTTPError as e:
