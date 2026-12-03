@@ -304,7 +304,7 @@ def mask_rows(rows):
     tokens = _mask_tokens()
     if not tokens:
         return rows
-    return [_mask_value("", r, tokens) if isinstance(r, dict) else _mask_scalar(r) for r in rows]
+    return [_mask_value("", r, tokens) for r in rows]
 
 
 def _clamp_rows(rows, top=0):
@@ -447,60 +447,45 @@ def _debug_post(op, payload, user="", mode="user") -> dict:
     status, data = _http("POST", url, login, password, body=body)
     if status != 200:
         return _err(status, data, "ai_debug/%s" % op)
-    if not isinstance(data, dict):  # сервис обязан отвечать JSON-объектом
-        return {"raw": _mask_scalar(str(data)[:2000]), "user": alias, "mode": mode}
-    data.setdefault("user", alias)
-    data["mode"] = mode
-    return data
+    context = {"user": alias, "mode": mode}
+    if not isinstance(data, dict) or (
+        op in ("query", "report") and not isinstance(data.get("rows", []), list)
+    ):
+        return {**context, "error": "ai_debug/%s: неожиданный формат ответа" % op}
+    if "error" in data:
+        return {**context, "error": "ai_debug/%s: сервер вернул ошибку" % op}
+    return {**mask_deep(data), **context}
 
 
 def debug_query(text, params=None, user="", mode="user", top=0) -> dict:
     """Произвольный текст запроса 1С через ai_debug; RLS — по режиму."""
-    res = _debug_post("query", {"text": text, "params": params or {}, "top": _eff_top(top)},
-                      user, mode)
-    if "rows" in res:
-        res["rows"] = mask_rows(res["rows"])
-    return res
+    return _debug_post("query", {"text": text, "params": params or {}, "top": _eff_top(top)},
+                       user, mode)
 
 
 def debug_report(report, variant="", params=None, filters=None, user="", mode="user", top=0) -> dict:
     """СКД-отчёт конфигурации/расширения: вариант настроек + параметры + отборы →
     таблица значений. filters: [{field, kind, value}], kind — вид сравнения
     (Равно, ВСписке, Содержит …)."""
-    res = _debug_post("report", {"report": report, "variant": variant,
-                                 "params": params or {}, "filters": filters or [],
-                                 "top": _eff_top(top)},
-                      user, mode)
-    if "rows" in res:
-        res["rows"] = mask_rows(res["rows"])
-    return res
+    return _debug_post("report", {"report": report, "variant": variant,
+                                  "params": params or {}, "filters": filters or [],
+                                  "top": _eff_top(top)},
+                       user, mode)
 
 
 def debug_settings(what, names=None, params=None, target_user="", user="", mode="user"):
     """Настройки ИБ: what = constants | functional_options | user_settings | access.
     names — имена констант/ФО/ключи настроек; params — параметры ФО;
     target_user — чей контекст смотрим (для user_settings/access)."""
-    res = _debug_post("settings", {"what": what, "names": names or [],
-                                   "params": params or {}, "target_user": target_user},
-                      user, mode)
-    # хранилища настроек/представления могут содержать ПДн — маскируем весь ответ,
-    # кроме служебных ключей
-    return _mask_result(res)
+    return _debug_post("settings", {"what": what, "names": names or [],
+                                    "params": params or {}, "target_user": target_user},
+                       user, mode)
 
 
 def debug_call(method, args=None, user="", mode="user"):
     """Вызов экспортного метода 'ОбщийМодуль.Функция' из whitelist расширения
     (aidbg_Настройки.РазрешенныеМетоды). Не входящие в whitelist сервер отклоняет."""
-    res = _debug_post("call", {"method": method, "args": args or []}, user, mode)
-    return _mask_result(res)  # result метода получения данных тоже может нести ПДн
-
-
-def _mask_result(res) -> dict:
-    """Маскировать содержательную часть ответа L3, не трогая служебные ключи."""
-    if not isinstance(res, dict):
-        return {"raw": mask_deep(res)}
-    service = {"user", "mode", "alias", "error"}
-    return {k: (v if k in service else mask_deep(v)) for k, v in res.items()}
+    return _debug_post("call", {"method": method, "args": args or []}, user, mode)
 
 
 def debug_health(user="") -> dict:

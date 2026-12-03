@@ -517,3 +517,48 @@ def test_garbage_max_rows_env_no_crash(base, monkeypatch):
     mod = _load()
     res = mod.odata_read("Catalog_Номенклатура")
     assert res.get("fetched") == 3  # фолбэк на дефолт, без ValueError
+
+
+@pytest.mark.parametrize(("call", "argument"), [
+    ("debug_query", "ВЫБРАТЬ 1"),
+    ("debug_report", "Остатки"),
+    ("debug_settings", "constants"),
+    ("debug_call", "ЦеныСервер.ЦенаНоменклатуры"),
+])
+def test_debug_post_masks_entire_response(base, monkeypatch, call, argument):
+    payload = {
+        "Пароль": "fictional-value",
+        "diagnostic": {"Телефон": "fictional-value"},
+        "rows": [["fixture@example.invalid", 12]],
+        "user": "server-supplied-name",
+        "mode": "server-supplied-mode",
+    }
+    monkeypatch.setattr(Mock1C, "do_POST", lambda self: self._send(200, payload))
+    result = getattr(_load(), call)(argument, user="manager")
+    assert result == {
+        "Пароль": "***",
+        "diagnostic": {"Телефон": "***"},
+        "rows": [["***", 12]],
+        "user": "manager",
+        "mode": "user",
+    }
+
+
+@pytest.mark.parametrize("payload", [
+    "fictional-value",
+    ["fictional-value"],
+    {"error": "fictional-value"},
+    {"rows": {"Value": "fictional-value"}},
+])
+def test_query_returns_local_error_for_invalid_response(base, monkeypatch, payload):
+    monkeypatch.setattr(Mock1C, "do_POST", lambda self: self._send(200, payload))
+    result = _load().debug_query("ВЫБРАТЬ 1")
+    assert "error" in result
+    assert "raw" not in result
+    assert "fictional-value" not in json.dumps(result)
+
+
+def test_odata_masks_array_rows(base, monkeypatch):
+    payload = {"value": [["fixture@example.invalid", {"Телефон": "fictional-value"}, 12]]}
+    monkeypatch.setattr(Mock1C, "do_GET", lambda self: self._send(200, payload))
+    assert _load().odata_read("Catalog_Номенклатура")["rows"] == [["***", {"Телефон": "***"}, 12]]
