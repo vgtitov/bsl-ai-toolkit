@@ -2,7 +2,8 @@
 """Дисциплина выполнения: Stop-хук Claude Code, который не даёт закончить ход «на словах».
 
 Три проверки ТЕКУЩЕГО хода (с последнего сообщения человека, а не всей сессии):
-  1. код изменён, а проверка не запускалась (тесты, линтер, BSL LS, смоук, проверка ошибок проекта);
+  1. код изменён, а проверка не запускалась (тесты, линтер, BSL LS для 1С, PHPStan и php -l для Битрикса,
+     смоук, проверка ошибок проекта); подсказка в сообщении по стеку изменённых файлов;
   2. ход кончается обещанием («сейчас сделаю», «далее я…») без вызова инструмента после него;
   3. не-код: заявлено «готово» после работы, но нет ни файла-результата, ни источников.
 
@@ -31,8 +32,17 @@ ARTIFACT_EXT = (".md", ".txt", ".docx", ".xlsx", ".pptx", ".pdf", ".csv", ".json
 # признак проверки: подстрока в команде Bash или в имени инструмента MCP
 VERIFY = ("pytest", "unittest", "bsl_guard", "rights_guard", "bsl-ls", "bsl_ls", "bsl-language-server",
           "onec_verify", "smoke", "designer_sync", "yaxunit", "get_project_errors", "syntax_check",
-          "phpunit", "phpstan", "php -l", "eslint", "npm test", "npm run test", "tsc", "ruff", "pyright",
+          "phpunit", "phpstan", "php -l", "php-cs-fixer fix --dry-run", "php-cs-fixer check", "bitrix_guard", "composer test", "eslint", "npm test",
+          "npm run test", "tsc", "ruff", "pyright", "shellcheck", "invoke-scriptanalyzer",
           "go test", "cargo test", "make test")
+# подсказка, чем проверять, по расширению изменённого файла: у 1С, Битрикса и скриптов свои проверки
+STACK_CHECKS = (
+    ((".bsl", ".os", ".mdo", ".form", ".dcs", ".rights"), "1С: BSL LS или bsl_guard, смоук"),
+    ((".php",), "PHP/Битрикс: php -l, PHPStan, PHP-CS-Fixer, phpunit"),
+    ((".py",), "Python: pytest, ruff"),
+    ((".js", ".ts", ".tsx", ".jsx"), "JS/TS: eslint, tsc, npm test"),
+    ((".ps1", ".sh"), "скрипты: shellcheck или Invoke-ScriptAnalyzer"),
+)
 PROMISE = ("i'll ", "i will ", "let me now", "next i ", "далее я ", "сейчас сделаю", "сейчас я ",
            "теперь сделаю", "приступаю", "осталось сделать", "сделаю это", "займусь")
 DONE_RE = re.compile(r"готов[оа]?\b|сделал|сделано|исправил|завершил|\bdone\b|\bfixed\b|\bcompleted\b",
@@ -41,8 +51,8 @@ POLITE = ("готов помочь", "готов ответить", "готов 
 EVIDENCE_RE = re.compile(r"https?://|\.(?:md|pdf|docx|xlsx|txt|csv)\b|/[\w.\-]+/[\w.\-]+|источник|согласно|"
                          r"цитат|см\.|\bsource\b|according to", re.IGNORECASE)
 
-MSG_CODE = ("Дисциплина: код изменён, а проверка не запускалась или упала. Прогони проверку (тесты, BSL LS, "
-            "смоук, линтер), добейся прохода и покажи вывод, прежде чем говорить «готово».")
+MSG_CODE = ("Дисциплина: код изменён, а проверка не запускалась или упала. Прогони проверку своего стека, "
+            "добейся прохода и покажи вывод, прежде чем говорить «готово».")
 MSG_PROMISE = ("Дисциплина: ход кончается обещанием без исполнения. Сделай обещанное сейчас "
                "или прямо скажи, что откладываешь и почему.")
 MSG_NONDEV = ("Дисциплина: заявлено «готово», но нет файла с результатом и источников. Сохрани результат "
@@ -109,27 +119,41 @@ def _is_code(path: str) -> bool:
     return low.endswith(CODE_EXT)
 
 
-def code_edited(uses: list) -> bool:
+def edited_code(uses: list) -> list:
+    """Пути изменённого кода хода; запись модуля через EDT MCP считается файлом .bsl."""
+    out = []
     for u in uses:
         name, inp = u.get("name", ""), u.get("input") or {}
         if name in EDIT_TOOLS and _is_code(str(inp.get("file_path", ""))):
-            return True
-        if "write_module_source" in name:
-            return True
-    return False
+            out.append(str(inp["file_path"]).lower())
+        elif "write_module_source" in name:
+            out.append("module.bsl")
+    return out
+
+
+def code_edited(uses: list) -> bool:
+    return bool(edited_code(uses))
+
+
+def code_message(uses: list) -> str:
+    """MSG_CODE и подсказка только для тех стеков, чьи файлы правились."""
+    paths = edited_code(uses)
+    hints = [h for ext, h in STACK_CHECKS if any(p.endswith(ext) for p in paths)]
+    return MSG_CODE + (" Для этих файлов: " + "; ".join(hints) + "." if hints else "")
 
 
 READERS = {"echo", "printf", "cat", "grep", "rg", "head", "tail", "less", "more", "ls", "sed", "awk", "find",
-           "git", "type", "get-content", "select-string", "write-host"}
+           "git", "type", "get-content", "select-string", "write-host", "get-command"}
 
 
 def _runs_check(command: str) -> bool:
     """Проверка именно запускается: в отрезке команды есть признак проверки и он не просто читается."""
     for seg in re.split(r"&&|\|\||[;|\n]", command.lower()):
-        words = [w for w in seg.split() if "=" not in w or w.startswith("-")]
+        words = [w for w in seg.split() if ("=" not in w or w.startswith("-")) and w != "&"]   # & вызов PowerShell
         if words and words[0] == "cd":
             continue
-        if words and words[0] not in READERS and any(tok in seg for tok in VERIFY):
+        norm = " ".join(seg.split())                    # двойные пробелы не прячут проверку
+        if words and words[0] not in READERS and "--version" not in words and any(tok in norm for tok in VERIFY):
             return True
     return False
 
@@ -171,7 +195,7 @@ def decide(turn: list) -> str:
     for p in POLITE:
         low = low.replace(p, " ")
     if code_edited(uses) and not verified(uses):
-        return MSG_CODE
+        return code_message(uses)
     if not tool_after and any(p in low[-400:] for p in PROMISE):
         return MSG_PROMISE
     if (DONE_RE.search(low) and len(uses) >= 2 and not code_edited(uses)
