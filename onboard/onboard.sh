@@ -87,9 +87,7 @@ else warn "uv не найден — switch_source пропущен (onec-code о
 
 say "6/8 Переменные окружения"
 warn "Добавь в ~/.zshrc (или ~/.bashrc): export ONEC_SRC_DIR=\"$SRC_DIR\""
-if [ "$WITH_OPENCODE" = 1 ]; then
-  warn "Для хуков OpenCode из отдельного рабочего каталога: export ONEC_TOOLKIT_DIR=\"$TEAM_DIR\""
-fi
+warn "Для хуков из отдельного рабочего каталога: export ONEC_TOOLKIT_DIR=\"$TEAM_DIR\""
 warn "Все переменные и их назначение — в .env.example (скопируй в .env и заполни под контур). Полная таблица: docs/mcp-deploy-and-use.md."
 warn "Для onec-metadata (bin/1c-meta, правки метаданных по SSH): опц. ONEC_1CV8_BIN и ONEC_REMOTE_WORKDIR; нужны ssh/scp/tar на машине."
 warn "Центральный onec-code (если развёрнут в команде) — подключение одной командой (токен у тимлида): bash scripts/set_token.sh"

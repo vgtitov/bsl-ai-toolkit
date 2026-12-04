@@ -28,7 +28,7 @@ Claude Code НЕ читает AGENTS.md нативно → связка чере
 
 Поддерживается плагин API OpenCode 1.x, проверяемая версия CLI — 1.19.6. Собери `sh build.sh opencode`
 или `.\build.ps1 opencode` и запусти `opencode` из клона Toolkit. Для отдельного каталога подключи адаптер
-явно: `bash onboard/onboard.sh --workdir <каталог> --opencode` или
+командой `bash onboard/onboard.sh --workdir <каталог> --opencode` или
 `.\onboard\onboard.ps1 -WorkDir <каталог> -OpenCode`. Онборд копирует конфигурацию адаптера.
 Установка CLI OpenCode выполняется отдельно, если ты решил им пользоваться.
 Запускай из окружения с переменными профиля. `opencode debug skill` показывает навыки, `opencode mcp list`
