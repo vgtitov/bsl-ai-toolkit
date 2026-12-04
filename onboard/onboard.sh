@@ -7,8 +7,9 @@
 #          bash onboard/onboard.sh --no-discipline        # без хука дисциплины (иначе ставится, режим warn)
 #          bash onboard/onboard.sh --no-codex             # без Codex (плагин и CLI для второго мнения)
 #          bash onboard/onboard.sh --no-copilot           # без M365 Copilot (второе мнение по умолчанию)
+#          bash onboard/onboard.sh --opencode             # подключить адаптер для уже установленного OpenCode
 set -euo pipefail
-WORKDIR="$(pwd)"; SRC_DIR="${ONEC_SRC_DIR:-$HOME/erp-src}"; WITH_PONYTAIL=1; PONYTAIL_MODE=""; WITH_DISCIPLINE=1; WITH_CODEX=1; WITH_COPILOT=1
+WORKDIR="$(pwd)"; SRC_DIR="${ONEC_SRC_DIR:-$HOME/erp-src}"; WITH_PONYTAIL=1; PONYTAIL_MODE=""; WITH_DISCIPLINE=1; WITH_CODEX=1; WITH_COPILOT=1; WITH_OPENCODE=0
 while [ $# -gt 0 ]; do case "$1" in
   --srcdir) SRC_DIR="$2"; shift 2;;
   --workdir) WORKDIR="$2"; shift 2;;
@@ -16,6 +17,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --no-discipline) WITH_DISCIPLINE=0; shift;;
   --no-codex) WITH_CODEX=0; shift;;
   --no-copilot) WITH_COPILOT=0; shift;;
+  --opencode) WITH_OPENCODE=1; shift;;
   --ponytail-mode) PONYTAIL_MODE="${2:?--ponytail-mode: нужен off|lite|full|ultra}"; shift 2;;
   *) echo "неизвестный аргумент: $1"; exit 1;;
 esac; done
@@ -65,15 +67,17 @@ if [ -f "$SRC_DIR/erp_mcp.py" ]; then rm -f "$SRC_DIR/erp_mcp.py"; ok "удал�
 
 say "5/7 Сборка конфигов из core/ + профиль .mcp.json, CLAUDE.md, AGENTS.md -> $WORKDIR"
 sh "$TEAM_DIR/build.sh" claude >/dev/null 2>&1 || warn "build.sh пропущен (проверь вручную)"
-opencode_plugin=".opencode/plugins/onec-toolkit.js"
-mkdir -p "$WORKDIR/.opencode/plugins"
 for file in .mcp.json CLAUDE.md AGENTS.md; do
   if [ ! "$TEAM_DIR/$file" -ef "$WORKDIR/$file" ]; then
     cp "$TEAM_DIR/$file" "$WORKDIR/$file"
   fi
 done
-if [ ! "$TEAM_DIR/$opencode_plugin" -ef "$WORKDIR/$opencode_plugin" ]; then
-  cp "$TEAM_DIR/adapters/opencode/onec-toolkit.js" "$WORKDIR/$opencode_plugin"
+if [ "$WITH_OPENCODE" = 1 ]; then
+  opencode_plugin=".opencode/plugins/onec-toolkit.js"
+  if [ ! "$TEAM_DIR/$opencode_plugin" -ef "$WORKDIR/$opencode_plugin" ]; then
+    mkdir -p "$WORKDIR/.opencode/plugins"
+    cp "$TEAM_DIR/adapters/opencode/onec-toolkit.js" "$WORKDIR/$opencode_plugin"
+  fi
 fi
 ok "профиль + правила (AGENTS.md + CLAUDE.md, сгенерированы из core/)"
 # Источник onec-code: local по умолчанию; central — если задан ONEC_MCP_URL и центр доступен (подключение — set_token, ниже).
