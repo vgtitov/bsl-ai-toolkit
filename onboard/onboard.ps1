@@ -10,6 +10,7 @@
   .\onboard.ps1 -NoDiscipline          # без хука дисциплины (иначе ставится, режим warn)
   .\onboard.ps1 -NoCodex               # без Codex (плагин и CLI для второго мнения)
   .\onboard.ps1 -NoCopilot             # без M365 Copilot (второе мнение по умолчанию)
+  .\onboard.ps1 -OpenCode              # подключить адаптер для уже установленного OpenCode
 #>
 param(
   [string]$WorkDir = (Get-Location).Path,
@@ -18,6 +19,7 @@ param(
   [switch]$NoDiscipline,
   [switch]$NoCodex,
   [switch]$NoCopilot,
+  [switch]$OpenCode,
   [ValidateSet('off','lite','full','ultra')][string]$PonytailMode
 )
 $ErrorActionPreference = 'Stop'
@@ -78,8 +80,10 @@ if ((Resolve-Path $WorkDir).Path -ne (Resolve-Path $TeamDir).Path) {
   Copy-Item $mcpSrc (Join-Path $WorkDir '.mcp.json') -Force
   Copy-Item (Join-Path $TeamDir 'AGENTS.md') (Join-Path $WorkDir 'AGENTS.md') -Force
   Copy-Item (Join-Path $TeamDir 'CLAUDE.md') (Join-Path $WorkDir 'CLAUDE.md') -Force
-  New-Item -ItemType Directory -Force -Path (Join-Path $WorkDir '.opencode\plugins') | Out-Null
-  Copy-Item (Join-Path $TeamDir 'adapters\opencode\onec-toolkit.js') (Join-Path $WorkDir '.opencode\plugins') -Force
+  if ($OpenCode) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $WorkDir '.opencode\plugins') | Out-Null
+    Copy-Item (Join-Path $TeamDir 'adapters\opencode\onec-toolkit.js') (Join-Path $WorkDir '.opencode\plugins') -Force
+  }
 }
 Ok "разложены профиль и правила"
 # Источник onec-code: local по умолчанию; central — если задан ONEC_MCP_URL и центр доступен (подключение — set_token, см. ниже).
