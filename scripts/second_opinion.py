@@ -83,8 +83,14 @@ def read_stdin_utf8() -> str:
 
 # ---------- звенья цепочки: каждое возвращает текст или None (звено недоступно) ----------
 
+def find_codex() -> str | None:
+    """CODEX_BIN (полный путь к файлу) важнее PATH: нужен, когда Python не видит каталог npm (например, Python из Microsoft Store)."""
+    p = os.environ.get("CODEX_BIN", "").strip()
+    return p if p and Path(p).is_file() else shutil.which("codex")
+
+
 def codex_exec(args: list, cwd: Path, stdin: str | None = None) -> str | None:
-    exe = shutil.which("codex")
+    exe = find_codex()
     if not exe:
         return None
     try:
@@ -374,7 +380,7 @@ def hints() -> str:
     """Одна строка «Что сделать» по звеньям, которые не настроены или на паузе. Только имена переменных и команды,
     без значений. Формат общий с operkontur-work-bundle (second_opinion.HINTS)."""
     out = []
-    if not shutil.which("codex"):
+    if not find_codex():
         out.append("Codex: установить и войти (python scripts/codex_setup.py, затем codex login)")
     else:
         out.append("Codex: если лимит, ждать сброса окна 5 ч или недели (не ждать, ревью идёт дальше); если не вошли, codex login")
@@ -399,7 +405,7 @@ def probe_copilot() -> tuple[bool, str]:
 
 
 def status(probe: bool = False) -> int:
-    print("Codex CLI:", "есть" if shutil.which("codex") else "нет (scripts/codex_setup.py)")
+    print("Codex CLI:", "есть" if find_codex() else "нет (scripts/codex_setup.py; Codex есть, но не виден: задайте CODEX_BIN)")
     cmd = copilot_cmd()
     print("M365 Copilot (по умолчанию) или иной ассистент:",
           ("настроен" + (" (своя команда)" if os.environ.get("AI_TOOLKIT_COPILOT_CMD") else " (встроенный адаптер, вход выполнен)")) if cmd

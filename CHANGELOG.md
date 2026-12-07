@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Added
+- `second_opinion.py`: переменная `CODEX_BIN` (полный путь к `codex`) для случая, когда Python не видит каталог npm, например Python из Microsoft Store. Без неё поиск идёт по `PATH`, как раньше.
+
 ## [2.10.1] - 2026-12-04
 
 ### Fixed
