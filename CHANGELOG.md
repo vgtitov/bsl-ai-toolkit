@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- `docs_sync_check.py` больше не падает с `UnicodeEncodeError` на консоли Windows с кодировкой cp1251: вывод переводится в UTF-8, как в остальных скриптах.
+
 ## [2.10.1] - 2026-12-04
 
 ### Fixed
