@@ -13,13 +13,17 @@
 EDT (`Configuration.mdo`) читаются те же значения по camelCase-тегам.
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 from onec_metadata.formats import configurator as cfg
+from onec_metadata.formats.detect import SourceFormat
 from onec_metadata.ops import OpPreconditionError
 
 _PLATFORM_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)")
+_FORMAT_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+")
+_EDT_CONFIGURATION = "{http://g5.1c.ru/v8/dt/metadata/mdclass}Configuration"
 
 
 def platform_version_from_bin(bin_path: str) -> str | None:
@@ -88,22 +92,64 @@ def read_config_version_info(path: Path) -> VersionInfo:
     """
     conf = _configuration_xml(path)
     doc = cfg.load(conf)
-    values = {field: _first_text(doc, cfg_tag, edt_tag)
-              for field, (cfg_tag, edt_tag) in _FIELDS.items()}
+    return _version_info(doc)
+
+
+def _version_info(doc) -> VersionInfo:
+    values = {name: _first_text(doc, cfg_tag, edt_tag)
+              for name, (cfg_tag, edt_tag) in _FIELDS.items()}
     return VersionInfo(**values)
 
+
+class RuntimeCheck(str, Enum):
+    """Result of an independent native operation, never inferred by XML audit."""
+    NOT_RUN = "not-run"
+    PASSED = "passed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class VersionEvidence:
+    """Observed file declarations and separate, optional native evidence."""
+    source_format: SourceFormat | None = None
+    format_version: str | None = None
+    designer_build_hint: str | None = None
+    designer_build_verified: str | None = None
+    export: RuntimeCheck = RuntimeCheck.NOT_RUN
+    import_: RuntimeCheck = RuntimeCheck.NOT_RUN
+
+
+def _version_evidence(doc, platform_hint: str | None) -> VersionEvidence:
+    root = doc.getroot()
+    if root.tag == cfg.q("md", "MetaDataObject") and root.find(cfg.q("md", "Configuration")) is not None:
+        declared = root.get("version", "")
+        version = declared if _FORMAT_VERSION_RE.fullmatch(declared) else None
+        return VersionEvidence(source_format=SourceFormat.CONFIGURATOR, format_version=version,
+                               designer_build_hint=platform_hint)
+    if root.tag == _EDT_CONFIGURATION:
+        # Configuration.mdo describes the project, not the Designer XML version.
+        return VersionEvidence(source_format=SourceFormat.EDT, designer_build_hint=platform_hint)
+    return VersionEvidence(designer_build_hint=platform_hint)
 
 @dataclass
 class VersionAudit:
     info: VersionInfo
     platform_version: str | None
     warnings: list[str]
+    evidence: VersionEvidence = field(default_factory=VersionEvidence)
 
-    def report(self) -> str:
-        head = f"[версия применения] платформа {self.platform_version}; {self.info.summary()}"
-        if not self.warnings:
-            return head
-        return head + "\n" + "\n".join("[!] " + w for w in self.warnings)
+    def report(self, *, include_evidence: bool = False) -> str:
+        lines = [f"[версия применения] платформа {self.platform_version}; {self.info.summary()}"]
+        lines.extend("[!] " + w for w in self.warnings)
+        if include_evidence:
+            e = self.evidence
+            fmt = e.source_format.name if e.source_format else "unknown"
+            lines.append(
+                f"[доказательства] формат={fmt} {e.format_version or 'unknown'}; "
+                f"Designer из пути={e.designer_build_hint or 'unknown'}; "
+                f"сборка Designer подтверждена={e.designer_build_verified or 'unknown'}; "
+                f"экспорт={e.export.value}; импорт={e.import_.value}")
+        return "\n".join(lines)
 
 
 def audit(local_src: Path, bin_path: str | None = None,
@@ -114,10 +160,12 @@ def audit(local_src: Path, bin_path: str | None = None,
     Ничего не блокирует — политика «фиксировать + предупреждать»: вызывающая
     сторона печатает `report()`; несовместимое отвергнет платформа при загрузке.
     """
-    info = read_config_version_info(local_src)
+    doc = cfg.load(_configuration_xml(local_src))
+    info = _version_info(doc)
     platform = platform_version_from_bin(bin_path) if bin_path else None
     warnings = compare_expected(info, expected or {})
-    return VersionAudit(info=info, platform_version=platform, warnings=warnings)
+    return VersionAudit(info=info, platform_version=platform, warnings=warnings,
+                        evidence=_version_evidence(doc, platform))
 
 
 def compare_expected(info: VersionInfo, expected: dict) -> list[str]:
