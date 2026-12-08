@@ -84,6 +84,11 @@ def audit_env(repo: Path) -> list[str]:
 
 
 def main(argv=None) -> int:
+    for s in (sys.stdout, sys.stderr):                 # консоль Windows cp1251 не печатает «⚠»
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", type=Path, default=Path.cwd())
     g = ap.add_mutually_exclusive_group()
