@@ -354,6 +354,10 @@ def _find_rg():
 RG = _find_rg()
 
 
+class _RipgrepError(RuntimeError):
+    """User-actionable search failure; never expose raw subprocess diagnostics."""
+
+
 def _grep(query, dirs, timeout=180):
     dirs = [base for base in dirs if _external_safe(base, base)]
     if not dirs:
@@ -365,9 +369,21 @@ def _grep(query, dirs, timeout=180):
         try:
             r = subprocess.run([RG, "-n", "--no-heading", "-i", "-S", "--path-separator", "/", "--", query, *ordinary],
                                capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            raise _RipgrepError(
+                "Поиск ripgrep не завершён: истекло время. Попробуйте выбрать более узкий слой (scope).") from None
+        except (OSError, ValueError):
+            raise _RipgrepError(
+                "Не удалось запустить ripgrep. Проверьте доступность ripgrep и корректность запроса.") from None
+        if r.returncode not in (0, 1):
+            # A failed run can still write partial matches; they are not a complete result.
+            if r.returncode == 2 and "regex parse error" in (r.stderr or "").lower():
+                raise _RipgrepError(
+                    "Поиск ripgrep не завершён (код 2): некорректный шаблон. Проверьте синтаксис регулярного выражения.")
+            raise _RipgrepError(
+                f"Поиск ripgrep не завершён (код {r.returncode}). Проверьте шаблон и доступ к выбранному слою.")
+        if r.returncode == 0:
             out = r.stdout.splitlines()
-        except Exception as e:
-            out = [f"[ошибка поиска rg: {e}]"]
     # Do not let an external recursive engine enter unchecked Windows junctions.
     dirs = external if RG else dirs
     ql = query.lower()
@@ -415,7 +431,10 @@ def search_1c(query: str, scope: str = "", max_results: int = 40) -> str:
         return _ambiguous_tag(sc)
     if not _scope_known(sc):
         return f"неизвестный scope '{sc}'.{_scope_hint()}"
-    raw = _grep(query, _dirs(sc))
+    try:
+        raw = _grep(query, _dirs(sc))
+    except _RipgrepError as e:
+        return str(e)
     if not raw:
         return f"по '{query}' ничего не найдено (scope={sc})."
     head = [_retag(l) for l in raw[:max_results]]
