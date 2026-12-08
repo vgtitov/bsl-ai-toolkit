@@ -4,6 +4,7 @@
   depersonalize(text, *, profile="toolkit", level="standard", kind="text", destination="external",
                 data_class=None, dictionary=None, session=None, ...) -> Result
   restore(text, mapping) / restore_checked(text, mapping, sent_tokens=...)
+  метки: в тексте [ЧЕЛОВЕК_1], в коде, JSON, diff и конфигурации __PERSON_1__; карта всегда в виде [ЧЕЛОВЕК_1]
   scan(text, dictionary=None) -> list[Leak]
 
 Профиль toolkit: универсальный. Секреты и токены не обезличиваются, а блокируют результат. Карта соответствий только
@@ -46,6 +47,35 @@ HARD_CLASSES: set = set()
 LEVELS = ("light", "standard", "strict")
 KINDS = ("text", "code", "diff", "json", "config")
 PH_RX = re.compile(r"\[([А-ЯЁA-Z]+)_(\d+)\]")
+# Метки для кода и команд (не text): __PERSON_1__ вместо [ЧЕЛОВЕК_1], без скобок и пробелов. Карта и отправленные метки всегда в каноне [ВИД_N],
+# restore и restore_checked принимают обе формы.
+_CODE_LAT = {"ЧЕЛОВЕК": "PERSON", "ОРГ": "ORG", "ТЕЛЕФОН": "PHONE", "ИНН": "INN", "УНП": "UNP", "СНИЛС": "SNILS", "КАРТА": "CARD",
+             "ПАСПОРТ": "PASSPORT", "ИДНОМЕР": "IDNUM", "РОЖДЕНИЕ": "BIRTHDATE", "ДАТА": "DATE", "АДРЕС": "ADDRESS", "МЕСТО": "PLACE",
+             "ПОЛЬЗОВАТЕЛЬ": "USER", "НИК": "NICK", "СЕРВЕР": "SERVER", "ХОСТ": "HOST", "БАЗА": "DB", "ПУТЬ": "PATH", "ТЕРМИН": "TERM",
+             "СУММА": "AMOUNT", "ЧИСЛО": "NUMBER", "EMAIL": "EMAIL", "IP": "IP", "URL": "URL", "IBAN": "IBAN"}
+_CODE_CYR = {v: k for k, v in _CODE_LAT.items()}
+CODE_RX = re.compile(r"__(" + "|".join(sorted(_CODE_CYR, key=len, reverse=True)) + r")_(\d+)__")
+ANY_PH_RX = re.compile(PH_RX.pattern + "|" + CODE_RX.pattern)
+
+
+def _ph_key(m) -> str:
+    """Канон метки по совпадению ANY_PH_RX: [ВИД_N] для обеих форм."""
+    return m.group(0) if m.group(1) else f"[{_CODE_CYR[m.group(3)]}_{m.group(4)}]"
+
+
+def _code_ph(ph: str) -> str:
+    m = PH_RX.fullmatch(ph)
+    lat = _CODE_LAT.get(m.group(1)) if m else None
+    return f"__{lat}_{m.group(2)}__" if lat else ph
+
+
+def _glued(text: str, a: int, b: int) -> bool:
+    """Метка вплотную к латинице, цифре или подчёркиванию: часть чужого идентификатора, кодовой формой не считается."""
+    return bool(re.match(r"[A-Za-z0-9_]", text[a - 1:a] if a else "") or re.match(r"[A-Za-z0-9_]", text[b:b + 1]))
+
+
+def _mask_ph(text: str) -> str:
+    return ANY_PH_RX.sub(lambda m: "\x00" * len(m.group(0)), text)
 
 
 class _Deadline(threading.local):
@@ -276,7 +306,7 @@ _KEY_SKIP = re.compile(r"(?i)(?:_|\b)(?:count|limit|length|len|ttl|name|field|la
 _SAFE_VAL = [re.compile(p) for p in (
     r"\$\{[A-Za-z_]\w*\}", r"\{\{\s*[A-Za-z_][\w.]*\s*\}\}", r"(?!)", r"\$[A-Za-z_]\w*", r"\$env:[A-Za-z_]\w*",
     r"os\.environ\[[\"'][A-Za-z_]\w*[\"']\]", r"(?:settings|config|conf|env|secrets|vault|self|this|process\.env)(?:\.[A-Za-z_]\w*)+", r"(?!)",
-    r"[*xX•#]{3,}|…|\.\.\.", r"<[A-Za-zА-Яа-яЁё _-]{2,30}>", r"`(?:[A-Z][A-Z0-9_]{2,}|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)`", r"(?i)none|null|nil|true|false|undefined|\"\"|''|%\d+|%[sd]|\{\d+\}|&[A-Za-zА-Яа-яЁё_]+|\$\d+|_\d{1,3}_|#\d{1,3}#|%\d{1,3}%|<\d{1,3}>|\[\d{1,3}\]", r"\[[А-ЯЁA-Z]+_\d+\]")]
+    r"[*xX•#]{3,}|…|\.\.\.", r"<[A-Za-zА-Яа-яЁё _-]{2,30}>", r"`(?:[A-Z][A-Z0-9_]{2,}|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)`", r"(?i)none|null|nil|true|false|undefined|\"\"|''|%\d+|%[sd]|\{\d+\}|&[A-Za-zА-Яа-яЁё_]+|\$\d+|_\d{1,3}_|#\d{1,3}#|%\d{1,3}%|<\d{1,3}>|\[\d{1,3}\]", r"\[[А-ЯЁA-Z]+_\d+\]", r"__[A-Z]+_\d+__")]
 _CODE_REFS = [re.compile(r"[A-Za-z_А-Яа-яЁё][\wА-Яа-яЁё]*(?:\.[A-Za-z_А-Яа-яЁё][\wА-Яа-яЁё]*)+"), re.compile(r"[A-Za-z_А-Яа-яЁё][\wА-Яа-яЁё.]*\(\s*(?:[A-Za-z_А-Яа-яЁё][\wА-Яа-яЁё]*)?\s*\)")]
 _IDENT = re.compile(r"[A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*")
 _BASIC_BARE = re.compile(r"(?i)\bbasic[ \t]+(?P<val>[A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])")
@@ -574,7 +604,7 @@ def find_secrets(text: str, kind: str = "text", strings=None, comments=None, whe
             continue
         for m in list(_ONEC_P.finditer(lm.group())) + [q for q in _ONEC_PQ.finditer(lm.group()) if "/" not in q.group("val") or re.search(r"\d", q.group("val"))]:
             v = m.group("val")
-            if _safe_value(v.strip('"'), False) or PH_RX.fullmatch(v):
+            if _safe_value(v.strip('"'), False) or ANY_PH_RX.fullmatch(v):
                 continue
             mark("значение секретного поля", lm.start() + m.start("val"), "флаг /P", v)
     text_nu = _URL_MASK.sub(lambda m: " " * len(m.group()), text)       # идентификаторы в ссылках не секреты (сама ссылка заменяется)
@@ -1101,7 +1131,7 @@ def _detect(text: str, dc: _Dict, profile: str, level: str, dyn: dict, ner_spans
                     if n_ <= len(pos_) and chk(v[:pos_[n_ - 1] + 1]):
                         v, end_ = v[:pos_[n_ - 1] + 1], m.start(grp) + pos_[n_ - 1] + 1
                         break
-            if not v or "\x00" in v or (chk and not chk(v)) or PH_RX.fullmatch(v.strip()):
+            if not v or "\x00" in v or (chk and not chk(v)) or ANY_PH_RX.fullmatch(v.strip()):
                 continue
             if kind == "IP":
                 if v.startswith(("127.", "0.0.0.0")):
@@ -1373,7 +1403,8 @@ class Session:
 
     def reserve(self, text: str):
         with self._mu:
-            for k, n in PH_RX.findall(text):
+            for m in ANY_PH_RX.finditer(text):
+                k, n = PH_RX.fullmatch(_ph_key(m)).groups()
                 self.counters[k] = max(self.counters.get(k, 0), int(n))
 
     def token(self, kind: str, key: str, orig: str) -> str:
@@ -1632,6 +1663,8 @@ def _depersonalize(text, *, profile, level, kind, lang, destination, data_class,
     present = {m.group(0) for m in PH_RX.finditer(clean)}
     mapping = {ph: o for ph, o in sess.items.values() if ph in present}
     sent = frozenset(m.group(0) for m in PH_RX.finditer(clean) if m.group(0) in mapping)
+    if kind != "text" and not leaks:                        # код, данные и команды: метки без скобок, только выданные этой сессией
+        clean = PH_RX.sub(lambda m: _code_ph(m.group(0)) if m.group(0) in mapping and not _glued(m.string, m.start(), m.end()) else m.group(0), clean)
     res = Result(ok=not leaks, clean=clean if not leaks else "", mapping=mapping, report=rep, leaks=leaks,
                  reason="leaks" if leaks else "", sent_tokens=sent, review=bool(rep.get("warnings")))
     if leaks:
@@ -1889,7 +1922,7 @@ _DIFF_META = re.compile(r"(?m)^(?:index [0-9a-f]+\.\.[0-9a-f]+(?: \d+)?$|@@ -\d+
 
 def _leaks(clean, dc, profile, level, use_ner, sess, elig=None, kind=None) -> list:
     """Остатки после замены. elig: для кода только строки и комментарии (имена внутри идентификаторов утечкой не считаются)."""
-    masked = PH_RX.sub(lambda m: "\x00" * len(m.group(0)), clean)
+    masked = _mask_ph(clean)
     dyn: dict = {}
     found = []
 
@@ -1937,7 +1970,7 @@ def scan(text: str, dictionary: Dictionary | None = None, *, profile: str = "too
     """Что осталось в тексте (проверка без замены): список Leak без значений."""
     t = normalize(text)
     dc = _Dict(dictionary)
-    masked = PH_RX.sub(lambda m: "\x00" * len(m.group(0)), t)
+    masked = _mask_ph(t)
     found = {(s, e, k) for s, e, k, *_ in _detect(masked, dc, profile, level, {}, [])}
     out = [Leak(k, s, e, _line_of(t, s)) for s, e, k in sorted(found) if k != "ДАТА"]
     if find_secrets(masked):
@@ -1948,7 +1981,8 @@ def scan(text: str, dictionary: Dictionary | None = None, *, profile: str = "too
 # ---------------------------------------------------------------- обратная подстановка
 
 def restore(text: str, mapping: dict) -> str:
-    return PH_RX.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
+    return ANY_PH_RX.sub(lambda m: m.group(0) if m.group(3) and _glued(text, m.start(), m.end())   # склеенную с идентификатором не подставляем
+                         else mapping.get(_ph_key(m), m.group(0)), text)
 
 
 def restore_checked(text: str, mapping: dict, sent_tokens=None, allowed_missing=()) -> RestoreResult:
@@ -1956,16 +1990,24 @@ def restore_checked(text: str, mapping: dict, sent_tokens=None, allowed_missing=
     allowed = set(allowed_missing)
     if not allowed <= sent:
         raise ValueError("invalid_allowed_missing")
-    present = {m.group(0) for m in PH_RX.finditer(text)}
-    unknown = sorted(t for t in present if t not in mapping or t not in sent)
+    found = [(m.group(0), _ph_key(m)) for m in ANY_PH_RX.finditer(text)]
+    present = {k for _, k in found}
+    unknown = sorted({t for t, k in found if k not in mapping or k not in sent})
     kinds = sorted({PH_RX.fullmatch(t).group(1) for t in mapping}, key=len, reverse=True)
-    damaged = []
+    damaged = [m.group(0) for m in CODE_RX.finditer(text) if _glued(text, m.start(), m.end())]   # cache__PERSON_1__x, ___PERSON_1___
     if kinds:
+        rest = CODE_RX.sub(lambda m: "\x00" * len(m.group(0)), text)        # целые кодовые метки уже учтены выше
         loose = re.compile(r"\[?\s*(" + "|".join(map(re.escape, kinds)) + r")\s*[_ ]\s*(\d+)\s*\]?", re.I)
-        for m in loose.finditer(text):
+        for m in loose.finditer(rest):
             tok = f"[{m.group(1).upper()}_{m.group(2)}]"
             if m.group(0) != tok or not re.fullmatch(r"\[[А-ЯЁA-Z]+_\d+\]", m.group(0)):
                 damaged.append(m.group(0))
+        lat = [_CODE_LAT[k] for k in kinds if k in _CODE_LAT]
+        if lat:                                           # кодовая метка с потерянным или лишним подчёркиванием, другой регистр
+            cl = re.compile(r"(?<![A-Za-z0-9_])(_*)(" + "|".join(lat) + r")_(\d+)(_*)(?![A-Za-z0-9_])", re.I)   # только отдельное слово целиком
+            for m in cl.finditer(rest):
+                if max(len(m.group(1)), len(m.group(4))) >= 2 or (m.group(1) and m.group(4)):
+                    damaged.append(m.group(0))
     missing = sorted(t for t in sent - present - allowed)
     return RestoreResult(restore(text, mapping), not (unknown or damaged or missing), unknown, sorted(set(damaged)), missing)
 
