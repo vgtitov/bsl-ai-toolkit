@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Напоминание: новая возможность должна быть отражена в README, CHANGELOG, .env.example и оглавлении документов.
 
-  python scripts/docs_sync_check.py [--staged | --base ORIGIN/MAIN] [--strict] [--audit-env]
+  python scripts/docs_sync_check.py [--staged | --base ORIGIN/MAIN] [--strict] [--audit-env] [--json]
 
 По изменению (staged или diff с базой) предупреждает, если:
   * добавлены файлы в scripts/, docs/, core/skills/*/references/, config/, onboard/, а README.md и CHANGELOG.md не тронуты;
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -31,7 +32,8 @@ IGNORE_ENV = {"PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", 
 def _git(repo: Path, *a: str) -> str:
     r = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo), *a], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
-    return r.stdout if r.returncode == 0 else ""
+    r.check_returncode()
+    return r.stdout
 
 
 def changes(repo: Path, base: str | None) -> tuple[list[tuple[str, str]], str]:
@@ -96,15 +98,37 @@ def main(argv=None) -> int:
     g.add_argument("--base")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--audit-env", action="store_true")
+    ap.add_argument("--json", action="store_true", help="машиночитаемый отчёт вместо обычного текста")
     a = ap.parse_args(argv)
-    if a.audit_env:
-        miss = audit_env(a.repo)
-        print("\n".join(miss) if miss else "все переменные окружения из кода есть в .env.example")
-        return 1 if (a.strict and miss) else 0
-    warns = check(a.repo, a.base)
-    for w in warns:
-        print(f"⚠ docs-sync: {w}")
-    return 1 if (a.strict and warns) else 0
+    mode = "audit-env" if a.audit_env else "diff"
+    findings = []
+    error = None
+    if a.audit_env and not a.repo.is_dir():
+        error = {"code": "invalid_directory", "message": "каталог проверки не найден"}
+    else:
+        try:
+            findings = audit_env(a.repo) if a.audit_env else check(a.repo, a.base)
+        except subprocess.CalledProcessError:
+            error = {"code": "git_failed", "message": "не удалось получить diff Git; проверьте репозиторий и базовую ревизию"}
+        except OSError:
+            error = {"code": "io_failed", "message": "не удалось запустить Git или прочитать файлы"}
+    if a.json:
+        print(json.dumps({
+            "schema_version": 1,
+            "check": "docs-sync",
+            "mode": mode,
+            "status": "error" if error else "findings" if findings else "clean",
+            "findings": findings,
+            "error": error,
+        }, ensure_ascii=False))
+    elif error:
+        print(f"docs-sync: {error['message']}", file=sys.stderr)
+    elif a.audit_env:
+        print("\n".join(findings) if findings else "все переменные окружения из кода есть в .env.example")
+    else:
+        for w in findings:
+            print(f"⚠ docs-sync: {w}")
+    return 2 if error else 1 if a.strict and findings else 0
 
 
 if __name__ == "__main__":
