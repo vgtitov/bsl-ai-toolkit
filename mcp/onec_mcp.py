@@ -6,7 +6,9 @@
 
 Поверх локальных клонов конфигураций/расширений 1С (EDT- или Designer-XML формат), поиск через ripgrep
 (с чистым Python-фолбэком). АВТО-ПОДХВАТ всех репозиториев в каталоге исходников: склонировал репо в
-ONEC_SRC_DIR — search/find/read видят его без правок.
+ONEC_SRC_DIR — search/find/read видят его без правок. При явно заданном абсолютном ONEC_SRC_DIR
+также распознаются отдельные выгрузки внешних обработок/отчётов (XML + одноимённый каталог
+непосредственно в ONEC_SRC_DIR). Бинарные EPF/ERF не открываются.
 
 Универсальность через КОНФИГ (необязательный TOML, путь в ONEC_LAYERS_CONFIG): группы/роли слоёв,
 человекочитаемые ярлыки (pin), scope-группы для поиска и режимы/профили контуров. Без конфига —
@@ -17,7 +19,9 @@ ONEC_SRC_DIR — search/find/read видят его без правок.
 Каталог исходников: ONEC_SRC_DIR (по умолчанию ~/erp-src). Транспорт: MCP_TRANSPORT (stdio|sse|streamable-http),
 MCP_HOST/MCP_PORT. Активный профиль из конфига: ONEC_PROFILE. Кроссплатформенно.
 """
-import os, glob, re, shutil, subprocess
+import os, glob, re, shutil, stat, subprocess
+from xml.etree import ElementTree as ET
+
 from mcp.server.fastmcp import FastMCP
 
 try:
@@ -76,6 +80,76 @@ def _profile_filter(repo):
     return True
 
 
+_MD_NS = "{http://v8.1c.ru/8.3/MDClasses}"
+_EXTERNAL_KINDS = {_MD_NS + "ExternalDataProcessor", _MD_NS + "ExternalReport"}
+
+
+def _plain_entry(path, kind=None):
+    """Reject hidden entries, symlinks and Windows reparse points (including junctions)."""
+    if os.path.basename(os.path.normpath(path)).startswith("."):
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    attrs = getattr(info, "st_file_attributes", 0)
+    if attrs & (stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_HIDDEN):
+        return False
+    return kind(info.st_mode) if kind else True
+
+
+def _same_path(a, b):
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _direct_plain_child(path, source_real, kind):
+    """Check that the physical entry is precisely a child of the selected source."""
+    return _plain_entry(path, kind) and _same_path(os.path.dirname(os.path.realpath(path)), source_real)
+
+
+_EXTERNAL_SRC_REAL = os.path.realpath(SRC)
+
+
+def _discover_external_roots():
+    """Standalone Designer export: direct <Name>.xml + <Name>/ under an explicit absolute SRC.
+    Do not traverse inventory repos looking for descriptors or index the export parent."""
+    if not os.environ.get("ONEC_SRC_DIR") or not os.path.isabs(SRC):
+        return {}
+    roots = {}
+    try:
+        with os.scandir(SRC) as entries:
+            descriptors = sorted((entry.name for entry in entries
+                                  if entry.name.endswith(".xml") and entry.is_file(follow_symlinks=False)))
+    except OSError:
+        return roots
+    for filename in descriptors:
+        name = filename[:-4]
+        path = os.path.join(SRC, filename)
+        folder = os.path.join(SRC, name)
+        if name in {"", ".", ".."} or "\\" in name or name in IGNORE or not _profile_filter(name):
+            continue
+        if (not _direct_plain_child(folder, _EXTERNAL_SRC_REAL, stat.S_ISDIR)
+                or not _direct_plain_child(path, _EXTERNAL_SRC_REAL, stat.S_ISREG)):
+            continue
+        try:
+            # Standard Designer UTF-8 export; bound input and reject DTDs.
+            with open(path, encoding="utf-8-sig") as f:
+                xml = f.read(1_048_577)
+            if len(xml) > 1_048_576 or "<!DOCTYPE" in xml:
+                continue
+            metadata = ET.fromstring(xml)
+        except (OSError, UnicodeError, ET.ParseError):
+            continue
+        if metadata.tag != _MD_NS + "MetaDataObject" or len(metadata) != 1:
+            continue
+        obj = metadata[0]
+        if obj.tag in _EXTERNAL_KINDS and obj.findtext(f"{_MD_NS}Properties/{_MD_NS}Name") == name:
+            roots[folder.replace("\\", "/")] = path.replace("\\", "/")
+    return roots
+
+
 def _discover_roots():
     """Найти корни конфигураций/расширений в SRC по подпапке CommonModules.
     Оба layout: EDT `<repo>/src/<имя>/src` и Designer-XML `<repo>/src/<имя>`.
@@ -129,7 +203,43 @@ def _classify(root):
     return _CLASSIFY_DEFAULT.get("role", "layer"), (f"[{tag}:{repo}]" if tag else f"[{repo}]")
 
 
-_ROOTS = _discover_roots()
+def _inside(path, base):
+    """Containment on absolute paths, including Windows drives."""
+    path, base = (os.path.normcase(os.path.abspath(p)) for p in (path, base))
+    try:
+        return os.path.commonpath((path, base)) == base
+    except ValueError:
+        return False
+
+
+def _external_safe(base, path, kind=None):
+    if base not in _EXTERNAL_ROOTS:
+        return True
+    if not _inside(path, base) or not _direct_plain_child(base, _EXTERNAL_SRC_REAL, stat.S_ISDIR):
+        return False
+    rel = os.path.relpath(path, base)
+    if rel == ".":
+        return kind is None or _plain_entry(base, kind)
+    # Check every component, including junctions that Python's islink() may not report.
+    current, physical = base, os.path.realpath(base)
+    segments = rel.split(os.sep)
+    for i, segment in enumerate(segments):
+        current = os.path.join(current, segment)
+        physical = os.path.join(physical, segment)
+        entry_kind = kind if i == len(segments) - 1 else stat.S_ISDIR
+        if not _plain_entry(current, entry_kind) or not _same_path(physical, os.path.realpath(current)):
+            return False
+    return True
+
+
+_LEGACY_ROOTS = _discover_roots()
+_LEGACY_REAL = [os.path.realpath(p) for p in _LEGACY_ROOTS]
+_EXTERNAL_ROOTS = {}
+for _base, _descriptor in _discover_external_roots().items():
+    _real = os.path.realpath(_base)
+    if not any(_inside(_real, r) or _inside(r, _real) for r in _LEGACY_REAL):
+        _EXTERNAL_ROOTS[_base] = _descriptor
+_ROOTS = sorted([*_LEGACY_ROOTS, *_EXTERNAL_ROOTS], key=len, reverse=True)
 _ROLE_OF = {}
 _TAG_OF = {}
 for _r in _ROOTS:
@@ -169,10 +279,24 @@ def _norm(x):
 _ALIASES = { _norm(k): str(v) for k, v in _ALIASES_CFG.items() if isinstance(v, str) and v }
 
 
+def _is_tag(scope):
+    return scope.strip().startswith("[") and scope.strip().endswith("]")
+
+
+def _tag_roots(tag):
+    return [r for r in _ROOTS if tag.strip().casefold() == _TAG_OF[r].casefold()]
+
+
+def _ambiguous_tag(tag):
+    return f"неоднозначный тег '{tag}': задайте уникальные label в настройках слоёв."
+
+
 def _match_roots(scope):
     """Сузить scope до КОНКРЕТНОГО слоя (а не роли/группы): подстрока имени репозитория
     или тега/ярлыка слоя; фолбэк — алиас из конфига ([aliases]: синоним → regex по репо).
     Возвращает совпавшие корни без дублей."""
+    if _is_tag(scope):
+        return _tag_roots(scope)
     sn = _norm(scope)
     if not sn:
         return []
@@ -195,6 +319,9 @@ def _scope_known(scope):
 def _dirs(scope):
     """Каталоги для поиска. scope: имя scope-группы/роли (из конфига) — по ролям;
     ИНАЧЕ конкретный слой по репо/тегу/алиасу (см. _match_roots)."""
+    if _is_tag(scope):
+        roots = _tag_roots(scope)
+        return roots if len(roots) == 1 else []
     if scope in SCOPES or scope in _ALL_ROLES:
         roles = _roles_for_scope(scope)
         return [r for r in _ROOTS if _ROLE_OF.get(r) in roles]
@@ -203,7 +330,8 @@ def _dirs(scope):
 
 def _retag(text):
     for root, tag in _ROOT_TAGS:
-        text = text.replace(root, tag)
+        if text.startswith(root + "/"):
+            return tag + text[len(root):]
     return text
 
 
@@ -227,20 +355,30 @@ RG = _find_rg()
 
 
 def _grep(query, dirs, timeout=180):
+    dirs = [base for base in dirs if _external_safe(base, base)]
     if not dirs:
         return []
-    if RG:
+    external = [base for base in dirs if base in _EXTERNAL_ROOTS]
+    ordinary = [base for base in dirs if base not in _EXTERNAL_ROOTS]
+    out = []
+    if RG and ordinary:
         try:
-            r = subprocess.run([RG, "-n", "--no-heading", "-i", "-S", "--path-separator", "/", query, *dirs],
+            r = subprocess.run([RG, "-n", "--no-heading", "-i", "-S", "--path-separator", "/", "--", query, *ordinary],
                                capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
-            return r.stdout.splitlines()
+            out = r.stdout.splitlines()
         except Exception as e:
-            return [f"[ошибка поиска rg: {e}]"]
-    ql, out = query.lower(), []
+            out = [f"[ошибка поиска rg: {e}]"]
+    # Do not let an external recursive engine enter unchecked Windows junctions.
+    dirs = external if RG else dirs
+    ql = query.lower()
     for base in dirs:
-        for root, _, files in os.walk(base):
+        for root, dirs_here, files in os.walk(base):
+            if base in _EXTERNAL_ROOTS:
+                dirs_here[:] = [d for d in dirs_here if _external_safe(base, os.path.join(root, d))]
             for fn in files:
                 fp = os.path.join(root, fn)
+                if not _external_safe(base, fp, stat.S_ISREG):
+                    continue
                 try:
                     if os.path.getsize(fp) > 4_000_000:
                         continue
@@ -273,6 +411,8 @@ def search_1c(query: str, scope: str = "", max_results: int = 40) -> str:
     if not _ROOTS:
         return f"код не найден локально ({SRC}). Склонируй репозитории в ONEC_SRC_DIR."
     sc = scope or DEFAULT_SCOPE
+    if _is_tag(sc) and len(_tag_roots(sc)) > 1:
+        return _ambiguous_tag(sc)
     if not _scope_known(sc):
         return f"неизвестный scope '{sc}'.{_scope_hint()}"
     raw = _grep(query, _dirs(sc))
@@ -291,12 +431,22 @@ def find_object(name: str, scope: str = "") -> str:
     if not _ROOTS:
         return f"код не найден локально ({SRC})."
     sc = scope or DEFAULT_SCOPE
+    if _is_tag(sc) and len(_tag_roots(sc)) > 1:
+        return _ambiguous_tag(sc)
     if not _scope_known(sc):
         return f"неизвестный scope '{sc}'.{_scope_hint()}"
     found, nl = [], name.lower()
     for base in _dirs(sc):
+        descriptor = _EXTERNAL_ROOTS.get(base)
+        if not _external_safe(base, base):
+            continue
+        if descriptor and nl in os.path.basename(base).lower() and _direct_plain_child(
+                descriptor, _EXTERNAL_SRC_REAL, stat.S_ISREG):
+            found.append(f"{_TAG_OF[base]} {descriptor}")
         base_depth = base.rstrip("/").count("/")
         for root, dnames, _ in os.walk(base):
+            if descriptor:
+                dnames[:] = [d for d in dnames if _external_safe(base, os.path.join(root, d))]
             if root.replace("\\", "/").rstrip("/").count("/") - base_depth >= 3:
                 dnames[:] = []
             for d in dnames:
@@ -310,15 +460,27 @@ def read_module(path: str, start: int = 1, end: int = 250) -> str:
     """Прочитать BSL-модуль или метаданные по пути (как из search_1c/find_object), строки start..end.
     Путь можно дать относительно тега слоя или абсолютный."""
     p = path.strip()
-    for root, tag in _ROOT_TAGS:
-        p = p.replace(tag, root)
-    p = p.strip()
-    if not os.path.isabs(p):
+    m = re.match(r"^(\[[^\]]+\])", p)
+    if m:
+        tag = m.group(1)
+        roots = _tag_roots(tag)
+        if len(roots) > 1:
+            return _ambiguous_tag(tag)
+        if not roots:
+            return f"файл не найден: {path}"
+        base = roots[0]
+        p = os.path.join(base, p[len(tag):].strip().lstrip("/\\"))
+        if not _external_safe(base, p):
+            return f"путь вне автоматического слоя или символическая ссылка: {path}"
+    elif not os.path.isabs(p):
         for base in _ROOTS:
             cand = os.path.join(base, p)
-            if os.path.exists(cand):
+            if _external_safe(base, cand) and os.path.exists(cand):
                 p = cand
                 break
+        else:
+            if _EXTERNAL_ROOTS:
+                return f"файл не найден в слое: {path}"
     if not os.path.isfile(p):
         return f"файл не найден: {path}"
     try:
@@ -335,14 +497,16 @@ def list_modules(scope: str = "") -> str:
     """Список общих модулей по слоям — что уже реализовано, чтобы переиспользовать, а не изобретать.
     scope: scope-группа ЛИБО конкретный слой по тегу/репо/алиасу ('' = по умолчанию)."""
     sc = scope or DEFAULT_SCOPE
+    if _is_tag(sc) and len(_tag_roots(sc)) > 1:
+        return _ambiguous_tag(sc)
     if not _scope_known(sc):
         return f"неизвестный scope '{sc}'.{_scope_hint()}"
     blocks = []
     for root in _dirs(sc):
         d = os.path.join(root, "CommonModules")
-        if not os.path.isdir(d):
+        if not _external_safe(root, d) or not os.path.isdir(d):
             continue
-        mods = sorted(os.listdir(d))
+        mods = sorted(m for m in os.listdir(d) if _external_safe(root, os.path.join(d, m)))
         blocks.append(f"Общие модули — {_TAG_OF.get(root, '[' + _repo_of(root) + ']')}:\n" + "\n".join(f"- {m}" for m in mods))
     return "\n\n".join(blocks) if blocks else "модули не найдены."
 
