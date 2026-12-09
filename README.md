@@ -1,10 +1,10 @@
-# bsl-ai-toolkit для команд 1С
+# bsl-ai-toolkit для ИТ-подразделений
 
 [![CI](https://github.com/vgtitov/bsl-ai-toolkit/actions/workflows/tests.yml/badge.svg)](https://github.com/vgtitov/bsl-ai-toolkit/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-00B9BF.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/)
 
-**Единый ИТ-хаб для команд 1С. От запроса бизнеса до выпуска и поддержки.**
+**Единый ИТ-хаб от запроса бизнеса до выпуска и поддержки. С инструментами для 1С.**
 
 [Открыть Toolkit в агенте и начать](#быстрый-старт) · [Попробовать на одной задаче](#попробуйте-на-одной-задаче) · [Проверить поддержку своей версии](#версии-платформы-1с-и-форматы-форм)
 
