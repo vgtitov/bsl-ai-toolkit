@@ -72,9 +72,9 @@ VibeFlow1C, Spec-Driven Development, Memory Bank, Kiro, субагенты, Shot
 
 ## 6. Сопоставление с руководствами Сбера по агентной разработке
 
-[AI-Disrupt PDLC — Product Development Lifecycle](https://sber.pro/publication/kak-iskusstvennii-intellekt-menyaet-zhiznennii-tsikl-sozdaniya-tsifrovih-produktov/)
+[AI-Disrupt PDLC — Product Development Lifecycle](https://agentic-ops.ru/documents/ru/whitepaper_full_ru.pdf)
 описывает перестройку разработки продуктов с ИИ: от намерения и проверяемой спецификации до выпуска.
-[AI PSLC — Product Service Lifecycle](https://www.sberbank.ru/ru/sberpress/tekhnologii/article?blockID=69b149cd-6db4-45aa-ade1-b6920d771b11&lang=ru&newsID=2ecd47ef-21eb-4743-9128-be9c111d31fb&regionID=77&type=NEWS)
+[AI-Disrupt PSLC — Product Service Lifecycle, обзор СберПро](https://sber.pro/publication/kak-iskusstvennii-intellekt-menyaet-zhiznennii-tsikl-sozdaniya-tsifrovih-produktov/)
 расширяет эту логику на эксплуатацию и возврат опыта в разработку. Ниже сопоставление практик, а не заявление
 о сертификации, полном внедрении методологии или принадлежности проекта Сберу.
 
