@@ -279,9 +279,12 @@ def test_onboarding_by_agent_prints_question_and_writes_nothing(st, monkeypatch,
     assert s["mode"] == "off" and s["declined_at"] and not mentor.onboarding_needed(s)
 
 
-def test_setup_and_update_scripts_call_onboarding():
-    for f in ("onboard/onboard.sh", "onboard/onboard.ps1", "scripts/update.sh", "scripts/update.ps1"):
+def test_setup_scripts_call_onboarding_and_update_requires_explicit_selection():
+    for f in ("onboard/onboard.sh", "onboard/onboard.ps1"):
         assert "mentor.py" in (ROOT / f).read_text(encoding="utf-8") and "onboarding" in (ROOT / f).read_text(encoding="utf-8"), f
+    for f in ("scripts/update.sh", "scripts/update.ps1"):
+        text = (ROOT / f).read_text(encoding="utf-8")
+        assert "AI_TOOLKIT_WITH_MENTOR" in text and "mentor.py" in text and "onboarding" in text, f
 
 
 def test_late_onboarding_yes_does_not_override_choice(st, capsys):
