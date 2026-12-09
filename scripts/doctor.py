@@ -62,7 +62,7 @@ def plan_for_server(name: str, spec: dict, env: dict) -> dict:
             file = resolve_env(args[i + 1], env)
     else:
         for a in args:                     # uv run --quiet ${SCRIPT} → файл = последний arg с переменной
-            if env_refs(a):
+            if env_refs(a) or (not a.startswith("-") and a.lower().endswith(".py")):
                 file = resolve_env(a, env)
     needs = list(env_refs(spec.get("command", "")))
     for a in args:
@@ -376,11 +376,14 @@ def main():
             pass
 
     ap = argparse.ArgumentParser(description="health-check окружения Claude Code для 1С")
+    ap.add_argument("--local-only", action="store_true", help="сверить локальные инструменты, не проверять сетевые MCP")
     ap.add_argument("--config", help="путь к .mcp.json (по умолчанию ./.mcp.json)")
     ap.add_argument("--base", help="строка соединения КОНКРЕТНОЙ базы — проверить её маску "
                                    "защиты от опасных действий (подключение не выполняется; "
                                    "по всем базам контура доктор не ходит намеренно)")
     ns = ap.parse_args()
+    if ns.local_only and ns.base:
+        ap.error("--base не используется с --local-only")
     env = dict(os.environ)
     results = []
 
@@ -393,10 +396,16 @@ def main():
                 raise ValueError("mcpServers должен быть объектом {имя: {command, args, env}}")
         except Exception as e:
             servers, cfg_err = {}, e
-    needs_java = any(Path(str(s.get("command", ""))).stem.lower() == "java" for s in servers.values())
-
-    results += check_prereqs(needs_java)
-    results += check_unsafe_action_protection(ns.base)
+    java_commands = [str(server.get("command", "")) for server in servers.values()
+                     if Path(str(server.get("command", ""))).stem.lower() == "java"]
+    # In local-only mode explicit Java binaries are checked with their MCP block, not against PATH.
+    needs_java = any(not Path(command).is_absolute() for command in java_commands) if ns.local_only else bool(java_commands)
+    prereqs = check_prereqs(needs_java)
+    if ns.local_only and java_commands and not needs_java:
+        prereqs = [row for row in prereqs if row[1] != "prereq java"]
+    results += prereqs
+    if not ns.local_only:
+        results += check_unsafe_action_protection(ns.base)
     results += check_com_connector()
     results += check_stuck_git_shells()
 
@@ -407,13 +416,26 @@ def main():
     else:
         try:
             for nm, spec in servers.items():
-                results.append(check_server(plan_for_server(nm, spec, env), env))
+                if ns.local_only and spec.get("type") in ("http", "sse"):
+                    results.append((WARN, f"mcp {nm}", "добавлен ранее, связь не проверена"))
+                else:
+                    plan = plan_for_server(nm, spec, env)
+                    if ns.local_only and any(
+                        str(plan.get(key) or "").startswith(("//", "\\"))
+                        for key in ("command", "file")
+                    ):
+                        results.append((WARN, f"mcp {nm}", "сетевой путь, связь не проверена"))
+                    else:
+                        results.append(check_server(plan, env))
             results.append((OK, ".mcp.json", f"{len(servers)} серверов: {', '.join(servers)}"))
         except Exception as e:
             results.append((BAD, ".mcp.json", f"не разобран: {e}"))
 
-    if env.get("ONEC_SRC_DIR"):
-        ok = Path(env["ONEC_SRC_DIR"]).exists()
+    src_dir = env.get("ONEC_SRC_DIR")
+    if src_dir and ns.local_only and src_dir.startswith(("//", "\\")):
+        results.append((WARN, "env ONEC_SRC_DIR", "сетевой путь, связь не проверена"))
+    elif src_dir:
+        ok = Path(src_dir).exists()
         results.append((OK if ok else WARN, "env ONEC_SRC_DIR",
                         env["ONEC_SRC_DIR"] + ("" if ok else " — каталог не существует")))
 
