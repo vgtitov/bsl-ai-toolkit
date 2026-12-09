@@ -359,7 +359,13 @@ def _eff_top(top):
     return min(top, _cfg()["max_rows"]) if top else _cfg()["max_rows"]
 
 
-def odata_read(entity, filter="", select="", top=0, skip=0, order="", expand="", user=""):
+def _strict_odata_table(data):
+    return (isinstance(data, dict) and not {"error", "odata.error"}.intersection(data)
+            and isinstance(data.get("value"), list)
+            and all(isinstance(row, dict) for row in data["value"]))
+
+
+def odata_read(entity, filter="", select="", top=0, skip=0, order="", expand="", user="", *, strict_table=False):
     """Чтение сущности OData (Catalog_…, Document_…, InformationRegister_… и т.д.)."""
     login, password, alias = _resolve_user(user)
     top = max(0, int(top or 0))
@@ -370,6 +376,8 @@ def odata_read(entity, filter="", select="", top=0, skip=0, order="", expand="",
     status, data = _http("GET", url, login, password)
     if status != 200:
         return _err(status, data, "OData %s" % entity)
+    if strict_table and not _strict_odata_table(data):
+        return {"error": "OData не вернуло ожидаемую таблицу."}
     rows = data.get("value", []) if isinstance(data, dict) else []
     rows, shown, total = _clamp_rows(rows, top)
     return {"user": alias, "entity": entity, "rows": mask_rows(rows),
@@ -395,7 +403,7 @@ def _odata_literal(v):
     return "'%s'" % s.replace("'", "''")
 
 
-def odata_virtual(register, func, params=None, select="", top=0, user=""):
+def odata_virtual(register, func, params=None, select="", top=0, user="", *, strict_table=False):
     """Виртуальная таблица регистра функцией OData: Balance | Turnovers |
     BalanceAndTurnovers | SliceLast | SliceFirst. register — имя сущности OData
     (напр. AccumulationRegister_ТоварыНаСкладах), params — {Period: ISO-дата,
@@ -409,6 +417,8 @@ def odata_virtual(register, func, params=None, select="", top=0, user=""):
     status, data = _http("GET", url, login, password)
     if status != 200:
         return _err(status, data, "OData %s_%s" % (register, func))
+    if strict_table and not _strict_odata_table(data):
+        return {"error": "OData не вернуло ожидаемую таблицу."}
     rows = data.get("value", []) if isinstance(data, dict) else []
     rows, shown, total = _clamp_rows(rows, top)
     return {"user": alias, "function": "%s_%s" % (register, func), "rows": mask_rows(rows),
@@ -576,7 +586,7 @@ def rls_probe(users, query_text="", params=None, entity="", filter="", top=50, s
 
 def load_presets():
     """Файл ONEC_DATA_PRESETS (json): {имя: {kind: query|report|read|virtual|call,
-    args: {…}, params_allowed: […], mode: user|privileged, user: alias, description}}."""
+    args: {…}, params_allowed: […], mode: user|privileged, user: alias, description, output_fields: […]}}."""
     path = os.environ.get("ONEC_DATA_PRESETS", "")
     if not path:
         return {}
@@ -586,6 +596,26 @@ def load_presets():
 
 
 _PRESET_KINDS = {"query", "report", "read", "virtual", "call"}
+_PRESET_OUTPUT_KEY = re.compile(r"[^\W\d]\w{0,127}\Z")
+_PRESET_OUTPUT_ERROR = "Пресет не вернул таблицу в безопасном формате."
+
+
+def _project_preset_rows(result, fields, tokens):
+    """Emit only approved aliases with scalar values; never re-emit backend metadata/errors."""
+    if not isinstance(result, dict) or "error" in result or not isinstance(result.get("rows"), list):
+        return {"error": _PRESET_OUTPUT_ERROR}
+    rows = result["rows"]
+    if not all(isinstance(row, dict) for row in rows):
+        return {"error": _PRESET_OUTPUT_ERROR}
+    import math
+    projected = [
+        {key: _mask_value(key, row[key], tokens) for key in fields
+         if key in row and type(row[key]) in (str, int, float, bool, type(None))
+         and (type(row[key]) is not float or math.isfinite(row[key]))}
+        for row in rows
+    ]
+    return {"rows": projected, "shown": len(projected)}
+
 
 
 def run_preset(name="", params=None) -> dict:
@@ -610,9 +640,31 @@ def run_preset(name="", params=None) -> dict:
     if illegal:
         return {"error": "пресет '%s': параметры %s не разрешены (params_allowed=%s)"
                          % (name, illegal, sorted(allowed))}
+    mode = p.get("mode", "user")
+    if "output_fields" not in p:
+        return _execute_preset(p, kind, extra)
+
+    fields = p["output_fields"]
+    if (kind == "call" or mode != "user" or not isinstance(fields, list)
+        or not 1 <= len(fields) <= 128
+        or not all(isinstance(field, str) and _PRESET_OUTPUT_KEY.fullmatch(field) for field in fields)
+        or len(set(fields)) != len(fields)):
+        return {"error": "output_fields: нужен список точных имён столбцов, только пользовательский табличный пресет."}
+    tokens = _mask_tokens()
+    if not tokens:
+        return {"error": "output_fields: маскирование отключено; выдача запрещена."}
+    try:
+        result = _execute_preset(p, kind, extra, strict_table=True)
+        return _project_preset_rows(result, fields, tokens)
+    except Exception:  # an upstream error can contain connection/request details; do not emit it
+        return {"error": _PRESET_OUTPUT_ERROR}
+
+
+def _execute_preset(p, kind, extra, *, strict_table=False):
     args = dict(p.get("args", {}))
     mode = p.get("mode", "user")
     user = p.get("user", "")
+    strict = {"strict_table": True} if strict_table else {}
     if kind == "query":
         qp = dict(args.get("params", {}))
         qp.update(extra)
@@ -631,13 +683,13 @@ def run_preset(name="", params=None) -> dict:
         for k, v in extra.items():
             flt = flt.replace("{%s}" % k, _odata_literal(v))
         return odata_read(args.get("entity", ""), filter=flt, select=args.get("select", ""),
-                          top=args.get("top", 0), order=args.get("order", ""), user=user)
+                          top=args.get("top", 0), order=args.get("order", ""), user=user, **strict)
     if kind == "virtual":
         vp = dict(args.get("params", {}))
         vp.update(extra)
         return odata_virtual(args.get("register", ""), args.get("function", "Balance"),
                              params=vp, select=args.get("select", ""),
-                             top=args.get("top", 0), user=user)
+                             top=args.get("top", 0), user=user, **strict)
     call_args = list(args.get("args", []))
     for k, v in extra.items():
         call_args = [v if a == "{%s}" % k else a for a in call_args]

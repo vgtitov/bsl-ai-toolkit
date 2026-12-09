@@ -582,3 +582,90 @@ def test_http_redirect_only_forwards_basic_auth_on_same_origin(base, monkeypatch
     origin = f"http://127.0.0.1:{port}"
     assert mod._http("GET", origin + "/same", "fixture", "example") == (200, {"authenticated": True})
     assert mod._http("GET", origin + "/other", "fixture", "example") == (200, {"authenticated": False})
+
+
+def test_preset_exports_only_explicit_scalar_columns_and_no_transport_metadata(monkeypatch):
+    mod = _load()
+    cfg = {"totals": {"kind": "query", "args": {"text": "synthetic"},
+                      "output_fields": ["Категория", "Сумма", "ИНН", "Детали"]}}
+    monkeypatch.setattr(mod, "load_presets", lambda: cfg)
+    monkeypatch.setattr(mod, "debug_query", lambda *a, **k: {
+        "rows": [{"Категория": "Товар", "Сумма": 830, "ИНН": "7727000000",
+                  "Детали": {"доп": "not-allowed"}, "InternalRef": "synthetic-private"}],
+        "transport-debug": "synthetic-private", "request": {"raw": "not-allowed"},
+    })
+    assert mod.run_preset("totals") == {
+        "rows": [{"Категория": "Товар", "Сумма": 830, "ИНН": "***"}], "shown": 1,
+    }
+
+
+@pytest.mark.parametrize("preset", [
+    {"kind": "query", "output_fields": []},
+    {"kind": "query", "output_fields": ["Сумма", "*"]},
+    {"kind": "query", "output_fields": ["Сумма", "Сумма"]},
+    {"kind": "query", "output_fields": ["Сумма"], "mode": "privileged"},
+    {"kind": "call", "output_fields": ["Сумма"]},
+])
+def test_bad_output_policy_refuses_to_call_1c(monkeypatch, preset):
+    mod = _load()
+    monkeypatch.setattr(mod, "load_presets", lambda: {"totals": preset})
+    def wrong(*a, **kw):
+        pytest.fail("invalid output policy reached 1C")
+    monkeypatch.setattr(mod, "debug_query", wrong)
+    monkeypatch.setattr(mod, "debug_call", wrong)
+    assert "error" in mod.run_preset("totals")
+
+
+def test_projected_preset_will_not_run_when_masking_is_disabled(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "load_presets", lambda: {"totals": {"kind": "query", "output_fields": ["Сумма"]}})
+    monkeypatch.setenv("ONEC_DATA_MASK_OFF", "1")
+    def wrong(*a, **kw):
+        pytest.fail("disabled masking reached 1C")
+    monkeypatch.setattr(mod, "debug_query", wrong)
+    assert "error" in mod.run_preset("totals")
+
+
+def test_projected_preset_does_not_repeat_backend_error_or_malformed_rows(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "load_presets", lambda: {"totals": {"kind": "query", "output_fields": ["Сумма"]}})
+    for result in ({"error": "synthetic-private"}, {"rows": [123, {"Сумма": 100}]}):
+        monkeypatch.setattr(mod, "debug_query", lambda *a, **kw: result)
+        out = mod.run_preset("totals")
+        assert "error" in out and "rows" not in out and "synthetic-private" not in json.dumps(out)
+
+
+def test_output_projection_uses_existing_1c_permissions_and_does_not_expose_debug_context(base, tmp_path, monkeypatch):
+    cfg = {"limited": {"kind": "query", "mode": "user", "user": "manager",
+                       "args": {"text": "SELECT synthetic"}, "output_fields": ["Description", "ИНН"]}}
+    path = tmp_path / "output-policy.json"
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("ONEC_DATA_PRESETS", str(path))
+    mod = _load()
+    result = mod.run_preset("limited")
+    assert result == {"rows": [{"Description": "Диван", "ИНН": "***"}], "shown": 1}
+
+
+@pytest.mark.parametrize("kind", ["read", "virtual"])
+@pytest.mark.parametrize("payload", [
+    {"error": "synthetic-private"}, {}, [], {"value": {}}, {"value": [{"Сумма": 9}, False]},
+    {"odata.error": "synthetic-private", "value": []},
+])
+def test_projected_odata_fails_closed_before_normalizing_malformed_payload(base, monkeypatch, kind, payload):
+    mod = _load()
+    config = {"data": {"kind": kind, "output_fields": ["Сумма"],
+                       "args": {"entity": "KnownCatalog", "register": "KnownRegister"}}}
+    monkeypatch.setattr(mod, "load_presets", lambda: config)
+    monkeypatch.setattr(mod, "_http", lambda *a, **k: (200, payload))
+    result = mod.run_preset("data")
+    assert "error" in result and "rows" not in result and "synthetic-private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("kind", ["read", "virtual"])
+def test_projected_odata_accepts_explicitly_empty_table(base, monkeypatch, kind):
+    mod = _load()
+    config = {"data": {"kind": kind, "output_fields": ["Сумма"],
+                       "args": {"entity": "KnownCatalog", "register": "KnownRegister"}}}
+    monkeypatch.setattr(mod, "load_presets", lambda: config)
+    monkeypatch.setattr(mod, "_http", lambda *a, **k: (200, {"value": []}))
+    assert mod.run_preset("data") == {"rows": [], "shown": 0}
