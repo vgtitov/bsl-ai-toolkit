@@ -40,13 +40,15 @@ fi
 # как раньше. Настройки репозитория:
 #   git config hooks.metadataGate false   — выключить здесь совсем
 #   git config hooks.metadataGate true    — требовать проверку: без python push не пройдёт
+#   git config --local hooks.metadataGateBase origin/main — явная база вместо выбора по умолчанию
 GATE="$(dirname "$0")/check_metadata_regression.py"
 GATE_MODE=$(git config --get hooks.metadataGate 2>/dev/null || true)
 if [ -f "$GATE" ] \
    && [ "$GATE_MODE" != "false" ] \
    && [ ! -f "scripts/check_metadata_regression.py" ] \
    && [ -n "$(git ls-files -- '*.mdo' | head -n 1)" ] \
-   && { git rev-parse --verify --quiet origin/develop >/dev/null 2>&1 \
+   && { git config --local --get-all hooks.metadataGateBase >/dev/null 2>&1 \
+        || git rev-parse --verify --quiet origin/develop >/dev/null 2>&1 \
         || git rev-parse --verify --quiet origin/main >/dev/null 2>&1; }; then
     # Поиск интерпретатора. EDT/EGit запускает хуки с УРЕЗАННЫМ PATH, где python недоступен —
     # тогда проверка молча не работала бы, а метаданные теряются именно при работе из IDE.
@@ -79,9 +81,16 @@ if [ -f "$GATE" ] \
             exit 1
         fi
         printf >&2 "\n%s\n\n" "[metadata-gate] пропущен: не найден python, проверить метаданные нечем. Укажите интерпретатор (git config --global hooks.metadataGatePython '/путь/к/python.exe') или включите строгий режим (git config hooks.metadataGate true), чтобы такой push не проходил молча."
-    elif ! PYTHONIOENCODING=utf-8 $GATE_PY "$GATE" </dev/null; then
-        printf >&2 "\n%s\n\n" "[metadata-gate] PUSH ОСТАНОВЛЕН: из метаданных или прав что-то пропало (список выше). Причина почти всегда одна — IDE перезаписала файл из устаревшей модели. Разберитесь по списку; если удаление осознанное — прогоните проверку с --allow и пушьте с --no-verify."
-        exit 1
+    else
+        PYTHONIOENCODING=utf-8 $GATE_PY "$GATE" </dev/null
+        GATE_STATUS=$?
+        if [ "$GATE_STATUS" -eq 1 ]; then
+            printf >&2 "\n%s\n\n" "[metadata-gate] PUSH ОСТАНОВЛЕН: из метаданных или прав что-то пропало (список выше). Причина почти всегда одна — IDE перезаписала файл из устаревшей модели. Разберитесь по списку; если удаление осознанное — прогоните проверку с --allow и пушьте с --no-verify."
+            exit 1
+        elif [ "$GATE_STATUS" -ne 0 ]; then
+            printf >&2 "\n%s\n\n" "[metadata-gate] PUSH ОСТАНОВЛЕН: проверка не выполнена (причина выше)."
+            exit 1
+        fi
     fi
 fi
 
