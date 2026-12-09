@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Адаптер к M365 Copilot (веб) через Playwright под залогиненной сессией: для second_opinion.py.
-С ЯВНЫМ выбором сильной модели (никогда не оставляет "Auto"). Сохранённая сессия, окно для входа один раз,
+С явным выбором режима (не оставляет случайный режим предыдущего чата). Сохранённая сессия, окно для входа один раз,
 дальше сам. Нужны Playwright (подтягивает `uv run --with playwright`) и установленный Microsoft Edge: адаптер
 работает через него, браузер скачивать не нужно. Необязательный: без него цепочка второго мнения идёт дальше.
 
@@ -15,24 +15,16 @@
 сессия сохраняется, вопрос повторяется скрыто. Принудительно показывать окно всегда: --visible или AI_TOOLKIT_COPILOT_VISIBLE=1.
 Не открывать окно входа никогда (сервер, CI): AI_TOOLKIT_COPILOT_NO_LOGIN_WINDOW=1 (на Linux без DISPLAY окно не открывается).
 
-Спросить (по умолчанию — новый чат, модель "gpt-latest" — НЕ Auto):
+Спросить:
     python scripts/copilot_adapter.py "текст вопроса" [--model gpt-latest|auto|quick|think-deeper]
                                       [--out файл.md] [--continue] [--visible]
                                       [--wait-timeout 180]
 
-Меню селектора модели Copilot Basic — ДВА уровня (снято вживую 04.08.2026):
-  верхний уровень (radio):     Auto / Quick response / Think deeper
-  пункт "GPT" (подменю):       GPT 5.6 Think deeper / GPT 5.5 Quick response — в момент
-                                проверки; версии сдвигаются с обновлениями Microsoft.
-
-  gpt-latest   — ПО УМОЛЧАНИЮ. Заходит в подменю "GPT" и берёт ПЕРВЫЙ (самый новый) пункт
-                 ПО ПОЗИЦИИ, не по номеру версии — переживёт выход GPT 5.7 без правки кода.
-                 Это явный выбор конкретной модели OpenAI, а не общий "Think deeper" Copilot.
-  think-deeper — верхнеуровневый режим Copilot "Think longer for better answers" (не привязан
-                 к конкретному провайдеру/версии) — используй, если нужно именно это, не GPT.
-  auto         — "Decides how long to think" — САМ решает. НЕ использовать по умолчанию
-                 (ровно то, от чего просили уйти — непредсказуемое качество/модель).
-  quick        — "Answers right away" — быстро, но мельче.
+Без настройки сначала пробуется актуальный GPT. Если в меню аккаунта такого пункта нет, адаптер
+явно выбирает Think deeper, затем Quick response, и сообщает о замене в stderr. В Auto сам не переходит.
+Чтобы закрепить режим, задайте --model или AI_TOOLKIT_COPILOT_MODEL; CLI важнее окружения.
+Явно выбранный режим не подменяется. Ошибка входа, лимит и технический сбой не означают,
+что модель отсутствует. Запрос отправляется только после выбора режима.
 
 ⚠ Селекторы завязаны на текущую вёрстку m365.cloud.microsoft/chat. Если Microsoft поменяет
 UI — сломается здесь первым; чинить по образцу accessibility-дампа страницы
@@ -64,6 +56,10 @@ MODEL_MENU_LABEL = {
 GPT_SUBMENU_TRIGGER = "GPT"
 ALL_MODELS = [*MODEL_MENU_LABEL, "gpt-latest"]
 DEFAULT_MODEL = "gpt-latest"
+MODEL_FALLBACKS = (DEFAULT_MODEL, "think-deeper", "quick")
+EXIT_MODEL = 76
+EXIT_AUTH = 77
+EXIT_CONFIG = 78
 
 EXIT_LIMIT = 75      # дневной лимит Copilot: отдельный код, вызывающий переходит к следующему звену цепочки
 # Страница отвечает обычным текстом, а не ошибкой: «You've used your daily chat limit. Please try again later.
@@ -225,36 +221,57 @@ def do_login():
     return 1
 
 
-def _select_model(page, model: str) -> None:
-    """Открыть селектор модели и явно выбрать пункт — НИКОГДА не оставлять то,
-    что было выбрано раньше (может оказаться Auto из прошлой сессии).
+class ModelUnavailable(RuntimeError):
+    """Пункт не появился в открытом меню, запрос ещё не отправлялся."""
 
-    "gpt-latest" заходит в подменю "GPT" и берёт режим «Think deeper» (иначе первый
-    пункт), не текст версии, чтобы не ломаться при выходе следующей GPT-модели."""
-    page.get_by_role("button", name="Model Selector").click()
-    if model == "gpt-latest":
-        trigger = page.locator('[role="menuitem"]', has_text=GPT_SUBMENU_TRIGGER).first
-        # 24.09.2026: подменю открывается с клавиатуры (focus + →), клик в headless его не
-        # раскрывает; оно теперь второй role="menu", а не listbox. Оба набора menuitemradio
-        # живут в DOM одновременно, поэтому берём пункт, чей текст начинается с «GPT».
-        # 19.10.2026: пункты стали role="menuitem" (выбор в aria-checked), а в подменю два
-        # режима одной модели — «GPT-x Quick response» и «GPT-x Think deeper». Берём Think
-        # deeper (ревью), иначе первый GPT-пункт; «GPT-» отсекает сам триггер «GPT\nOpenAI».
-        trigger.focus()
+
+def _visible(option, timeout=3000):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+    try:
+        option.wait_for(state="visible", timeout=timeout)
+    except PlaywrightTimeout:
+        return False
+    return True
+
+
+def _select_model(page, model: str) -> None:
+    selector = page.get_by_role("button", name="Model Selector")
+    if selector.get_attribute("aria-expanded", timeout=5000) != "true":
+        selector.click(timeout=5000)
+    # Отсутствие открытого меню — технический сбой, а не повод сменить режим.
+    page.locator(_ITEMS).first.wait_for(state="visible", timeout=5000)
+    if model == DEFAULT_MODEL:
+        trigger = page.get_by_role("menuitem", name=re.compile(r"^" + re.escape(GPT_SUBMENU_TRIGGER) + r"(?:\s|$)")).first
+        if not _visible(trigger):
+            raise ModelUnavailable(model)
+        trigger.focus(timeout=5000)
         page.keyboard.press("ArrowRight")
-        import re as _re
-        gpt = page.locator(_ITEMS, has_text=_re.compile(r"^\s*GPT-"))
-        gpt.first.wait_for()
+        gpt = page.locator(_ITEMS, has_text=re.compile(r"^\s*GPT-"))
+        if not _visible(gpt.first):
+            raise ModelUnavailable(model)
         deeper = gpt.filter(has_text="Think deeper").first
-        try:
-            deeper.wait_for(timeout=3000)    # подменю может дорисовываться по пунктам
-        except Exception:                    # пункта нет вовсе: берём первый GPT
-            gpt.first.click()
-            return
-        deeper.click()                       # сбой клика не глушим, модель не подменяем
+        (deeper if _visible(deeper) else gpt.first).click(timeout=5000)
         return
-    label = MODEL_MENU_LABEL[model]
-    page.locator(_ITEMS, has_text=label).first.click()
+    option = page.locator(_ITEMS, has_text=re.compile(r"^\s*" + re.escape(MODEL_MENU_LABEL[model]))).first
+    if not _visible(option):
+        raise ModelUnavailable(model)
+    option.click(timeout=5000)
+
+
+def _choose_model(page, requested: str | None) -> str:
+    candidates = (requested,) if requested is not None else MODEL_FALLBACKS
+    for index, model in enumerate(candidates):
+        try:
+            _select_model(page, model)
+        except ModelUnavailable:
+            if index == len(candidates) - 1:
+                raise
+            page.keyboard.press("Escape")
+            continue
+        if index:
+            print(f"TOOLKIT_COPILOT_MODE:{model}", file=sys.stderr, flush=True)
+        return model
+    raise AssertionError("no Copilot model candidates")
 
 
 _ITEMS = '[role="menuitemradio"], [role="menuitem"]'
@@ -308,11 +325,11 @@ def _login_visible(reason: str) -> bool:
         return do_login() == 0
 
 
-def ask(prompt: str, model: str = DEFAULT_MODEL, new_chat: bool = True,
+def ask(prompt: str, model: str | None = None, new_chat: bool = True,
         headless: bool | None = None, wait_timeout: int = 180, files=None) -> str:
     """Скрытый режим по умолчанию. Окно показывается до первого входа и при ошибке аутентификации, после входа
     вопрос повторяется скрыто (один раз). headless=False показывает окно всегда."""
-    if model not in ALL_MODELS:
+    if model is not None and model not in ALL_MODELS:
         raise ValueError(f"неизвестная модель {model!r}, доступно: {ALL_MODELS}")
     if headless is None:
         headless = _headless_default()
@@ -320,14 +337,14 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, new_chat: bool = True,
         headless = True                     # сервер, CI, Linux без DISPLAY: окно показать нельзя ни при каких настройках
     if not PROFILE_DIR.exists():
         if not _can_show_window() or not _login_visible("Нет сохранённой сессии M365 Copilot."):
-            raise RuntimeError("Нет сессии. Сначала: ! python scripts/copilot_adapter.py --login")
+            raise AuthError("Нет сессии. Сначала войдите в Copilot. Запустите copilot_adapter.py --login.")
     try:
         return _ask_once(prompt, model, new_chat, headless, wait_timeout, files)
-    except AuthError as e:
+    except AuthError:
         if not _can_show_window():
-            raise RuntimeError(f"{e}. Повтори: ! python scripts/copilot_adapter.py --login") from None
+            raise AuthError("Вход в Copilot не подтверждён. Запустите copilot_adapter.py --login.") from None
         if not _login_visible("Сессия M365 Copilot недействительна (ошибка входа)."):
-            raise RuntimeError("Вход не выполнен за 5 минут. Повтори: ! python scripts/copilot_adapter.py --login") from None
+            raise AuthError("Вход в Copilot не завершён. Запустите copilot_adapter.py --login.") from None
         return _ask_once(prompt, model, new_chat, headless, wait_timeout, files)
 
 
@@ -357,7 +374,7 @@ def _send(page, box, wait_s: float = 8.0) -> None:
         box.press("Enter")
 
 
-def _ask_once(prompt: str, model: str, new_chat: bool, headless: bool, wait_timeout: int, files=None) -> str:
+def _ask_once(prompt: str, model: str | None, new_chat: bool, headless: bool, wait_timeout: int, files=None) -> str:
     from playwright.sync_api import sync_playwright
     with _ProfileLock(), sync_playwright() as p:
         ctx = _new_context(p, headless)
@@ -421,8 +438,11 @@ def _ask_once(prompt: str, model: str, new_chat: bool, headless: bool, wait_time
         time.sleep(3)                       # чат дорисовывается после редиректа, элементы пересоздаются
         for attempt in range(3):            # 24.09.2026: «element was detached from the DOM» на первом клике
             try:
-                _select_model(page, model)
+                _choose_model(page, model)
                 break
+            except ModelUnavailable:
+                ctx.close()
+                raise
             except Exception:
                 if attempt == 2:
                     raise
@@ -478,7 +498,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("prompt", nargs="?", help="текст вопроса Copilot")
     ap.add_argument("--login", action="store_true")
-    ap.add_argument("--model", choices=ALL_MODELS, default=DEFAULT_MODEL)
+    ap.add_argument("--model", choices=ALL_MODELS)
     ap.add_argument("--continue", dest="continue_chat", action="store_true",
                      help="не начинать новый чат, продолжить последний открытый")
     ap.add_argument("--headless", action="store_true", help="скрытый режим (теперь по умолчанию, оставлено для совместимости)")
@@ -496,9 +516,19 @@ def main():
     if not a.prompt:
         ap.error("нужен текст вопроса (или - для STDIN) либо --login")
 
+    model = a.model or os.environ.get("AI_TOOLKIT_COPILOT_MODEL", "").strip() or None
+    if model is not None and model not in ALL_MODELS:
+        print("Некорректный AI_TOOLKIT_COPILOT_MODEL; допустимо: " + ", ".join(ALL_MODELS), file=sys.stderr)
+        return EXIT_CONFIG
     try:
-        answer = ask(a.prompt, model=a.model, new_chat=not a.continue_chat,
+        answer = ask(a.prompt, model=model, new_chat=not a.continue_chat,
                      headless=False if a.visible else None, wait_timeout=a.wait_timeout, files=a.file)
+    except ModelUnavailable:
+        print("Запрошенный режим недоступен в меню Copilot. Проверьте AI_TOOLKIT_COPILOT_MODEL.", file=sys.stderr)
+        return EXIT_MODEL
+    except AuthError:
+        print("Профиль Copilot требует входа. Запустите copilot_adapter.py --login.", file=sys.stderr)
+        return EXIT_AUTH
     except LimitError as e:
         print(f"⚠ Лимит Copilot: {e}", file=sys.stderr)
         return EXIT_LIMIT

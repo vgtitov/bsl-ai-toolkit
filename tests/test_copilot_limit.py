@@ -179,3 +179,108 @@ def test_chain_ignores_codex_limit_text(monkeypatch):
     chain = (("notrain", lambda p, f: "You've used your daily chat limit."),)
     who, body = so.ask("q", chain=chain, codex=lambda *a, **k: "usage: try again later", risk="normal")
     assert who == ""                                        # лимит с кодом 0 не принят ни за ответ звена, ни за ответ Codex
+
+
+def test_default_model_switches_inside_copilot_only_if_menu_choice_missing(adapter, monkeypatch, capsys):
+    attempted, keys = [], []
+    def select(page, model):
+        attempted.append(model)
+        if model != "quick":
+            raise adapter.ModelUnavailable(model)
+    monkeypatch.setattr(adapter, "_select_model", select)
+    page = type("Page", (), {"keyboard": type("Keys", (), {"press": keys.append})()})()
+    assert adapter._choose_model(page, None) == "quick"
+    assert attempted == ["gpt-latest", "think-deeper", "quick"]
+    assert keys == ["Escape", "Escape"]
+    assert "TOOLKIT_COPILOT_MODE:quick" in capsys.readouterr().err
+
+
+def test_explicit_copilot_mode_never_silently_substituted(adapter, monkeypatch):
+    attempted = []
+    def select(page, model):
+        attempted.append(model)
+        raise adapter.ModelUnavailable(model)
+    monkeypatch.setattr(adapter, "_select_model", select)
+    with pytest.raises(adapter.ModelUnavailable):
+        adapter._choose_model(None, "gpt-latest")
+    assert attempted == ["gpt-latest"]
+
+
+def test_copilot_cli_accepts_env_without_requiring_command_override(adapter, monkeypatch, capsys):
+    monkeypatch.setenv("AI_TOOLKIT_COPILOT_MODEL", "quick")
+    monkeypatch.setattr(sys, "argv", ["copilot_adapter.py", "вопрос"])
+    seen = []
+    def ask(_prompt, **kwargs):
+        seen.append(kwargs["model"])
+        return "ответ"
+    monkeypatch.setattr(adapter, "ask", ask)
+    assert adapter.main() == 0
+    assert seen == ["quick"]
+    assert capsys.readouterr().out == "ответ\n"
+
+
+def test_second_opinion_reports_missing_model_without_echoing_stderr(monkeypatch, tmp_path, capsys):
+    so = _load("second_opinion")
+    fake = tmp_path / "fake_missing.py"
+    fake.write_text("import sys\nprint('private-opaque-debug', file=sys.stderr)\nsys.exit(76)\n", encoding="utf-8")
+    monkeypatch.setenv("AI_TOOLKIT_COPILOT_CMD", f'"{sys.executable}" "{fake}"')
+    assert so.copilot("synthetic") is None
+    assert "модель" in so.COPILOT_LAST_WHY
+    streams = capsys.readouterr()
+    assert "модель" in streams.err and "private-opaque-debug" not in streams.out + streams.err
+
+
+def test_second_opinion_reports_in_provider_fallback_separately_from_answer(monkeypatch, tmp_path, capsys):
+    so = _load("second_opinion")
+    fake = tmp_path / "fake_fallback.py"
+    fake.write_text("import sys\nprint('TOOLKIT_COPILOT_MODE:quick', file=sys.stderr)\nprint('result')\n", encoding="utf-8")
+    monkeypatch.setenv("AI_TOOLKIT_COPILOT_CMD", f'"{sys.executable}" "{fake}"')
+    assert so.copilot("synthetic").strip() == "result"
+    streams = capsys.readouterr()
+    assert "quick" in streams.err and not streams.out
+
+
+def test_copilot_cli_flag_precedes_invalid_env(adapter, monkeypatch, capsys):
+    monkeypatch.setenv("AI_TOOLKIT_COPILOT_MODEL", "not-a-mode")
+    monkeypatch.setattr(sys, "argv", ["copilot_adapter.py", "--model", "think-deeper", "вопрос"])
+    seen = []
+    def ask(_prompt, **kwargs):
+        seen.append(kwargs["model"])
+        return "ответ"
+    monkeypatch.setattr(adapter, "ask", ask)
+    assert adapter.main() == 0 and seen == ["think-deeper"]
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["copilot_adapter.py", "вопрос"])
+    assert adapter.main() == 78 and seen == ["think-deeper"]
+    assert "not-a-mode" not in capsys.readouterr().err
+
+
+def test_copilot_technical_failure_is_not_model_absence(adapter, monkeypatch):
+    attempted = []
+    def select(_page, model):
+        attempted.append(model)
+        raise TimeoutError("page navigated before menu opened")
+    monkeypatch.setattr(adapter, "_select_model", select)
+    with pytest.raises(TimeoutError):
+        adapter._choose_model(None, None)
+    assert attempted == ["gpt-latest"]
+
+
+def test_second_opinion_explicit_probe_returns_error_when_unavailable(monkeypatch, capsys):
+    so = _load("second_opinion")
+    monkeypatch.setattr(so, "copilot_cmd", lambda: "local-command")
+    monkeypatch.setattr(so, "probe_copilot", lambda: (False, "configured, login needed"))
+    assert so.status(probe=True) == 1
+    assert "НЕ ПРОЙДЕНА" in capsys.readouterr().out
+    assert so.status() == 0
+
+
+def test_copilot_login_failure_is_distinct_from_missing_model(adapter, monkeypatch, capsys):
+    monkeypatch.delenv("AI_TOOLKIT_COPILOT_MODEL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["copilot_adapter.py", "вопрос"])
+    def denied(_prompt, **_kwargs):
+        raise adapter.AuthError("private-opaque-debug")
+    monkeypatch.setattr(adapter, "ask", denied)
+    assert adapter.main() == 77
+    err = capsys.readouterr().err
+    assert "--login" in err and "private-opaque-debug" not in err
