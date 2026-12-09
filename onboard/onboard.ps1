@@ -169,11 +169,14 @@ if (-not $NoCopilot -and $Enable -contains 'copilot') {
   catch { Warn "copilot_setup с ошибкой (не критично)" }
 }
 
-if ($WithMentor -and (Resolve-Path $WorkDir).Path -eq (Resolve-Path $TeamDir).Path) {
-  Say "Наставник по работе с ИИ (один вопрос, по умолчанию выключен)"
+# Personal preference; offer it independently of the integration menu and workdir.
+if (-not $NonInteractive -and ($WithMentor -or -not [Console]::IsInputRedirected)) {
   $mn = Join-Path $TeamDir 'scripts\mentor.py'
-  try { if (Get-Command uv -ErrorAction SilentlyContinue) { uv run $mn onboarding } else { python $mn onboarding } } catch { }
-} elseif ($WithMentor) { Warn "Наставник по работе с ИИ работает в папке набора ($TeamDir); включить там: /ai-mentor on" }
+  try {
+    & $python.Source $mn onboarding
+    if ($LASTEXITCODE -ne 0) { Warn "Не удалось показать вопрос о наставнике" }
+  } catch { Warn "Не удалось показать вопрос о наставнике" }
+}
 
 Say "Готово. Ручные шаги"
 @"

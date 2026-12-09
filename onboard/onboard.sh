@@ -7,13 +7,13 @@
 set -euo pipefail
 WORKDIR="$(pwd)"; SRC_DIR="${ONEC_SRC_DIR:-$HOME/erp-src}"; PONYTAIL_MODE=""; WITH_DISCIPLINE=0; WITH_OPENCODE=0
 WITH_PONYTAIL=0; WITH_CODEX=0; WITH_COPILOT=0; WITH_BSL_INSTALL=0; WITH_MENTOR=0; WITH_GIT_HOOKS=0
-NO_PONYTAIL=0; NO_CODEX=0; NO_COPILOT=0; NO_DISCIPLINE=0; MENU=1; PROBE=0; SELECTED=(); DECLINED=()
+NO_PONYTAIL=0; NO_CODEX=0; NO_COPILOT=0; NO_DISCIPLINE=0; MENU=1; NON_INTERACTIVE=0; PROBE=0; SELECTED=(); DECLINED=()
 while [ $# -gt 0 ]; do case "$1" in
   --srcdir) SRC_DIR="$2"; shift 2;;
   --workdir) WORKDIR="$2"; shift 2;;
   --enable) SELECTED+=("${2:?--enable: нужна опция}"); MENU=0; shift 2;;
   --decline) DECLINED+=("${2:?--decline: нужна группа}"); MENU=0; shift 2;;
-  --non-interactive) MENU=0; shift;;
+  --non-interactive) NON_INTERACTIVE=1; MENU=0; shift;;
   --probe-central) PROBE=1; MENU=0; shift;;
   --no-ponytail) NO_PONYTAIL=1; MENU=0; shift;;
   --no-discipline) NO_DISCIPLINE=1; shift;;
@@ -145,11 +145,9 @@ if [ "$WITH_COPILOT" = 1 ]; then
   "${PY[@]}" "$TEAM_DIR/scripts/copilot_setup.py" || warn "copilot_setup с ошибкой (не критично)"
 fi
 
-if [ "$WITH_MENTOR" = 1 ] && [ "$(cd "$WORKDIR" && pwd -P)" = "$(cd "$TEAM_DIR" && pwd -P)" ]; then
-  say "Наставник по работе с ИИ (один вопрос, по умолчанию выключен)"
-  "${PY[@]}" "$TEAM_DIR/scripts/mentor.py" onboarding || true
-elif [ "$WITH_MENTOR" = 1 ]; then # хук наставника лежит в папке набора; в чужой workdir он не попадает
-  warn "Наставник по работе с ИИ работает в папке набора ($TEAM_DIR); включить там: /ai-mentor on"
+# The mentor preference is personal, not tied to the integration menu or a workdir.
+if [ "$NON_INTERACTIVE" = 0 ] && { [ -t 0 ] || [ "$WITH_MENTOR" = 1 ]; }; then
+  "$PYTHON" "$TEAM_DIR/scripts/mentor.py" onboarding || warn "Не удалось показать вопрос о наставнике"
 fi
 
 say "Готово. Ручные шаги"

@@ -233,3 +233,78 @@ def test_java_use_updates_only_stock_bsl_profile_in_mixed_project(tmp_path, monk
     blocks = json.loads(profile.read_text())["mcpServers"]
     assert blocks["custom"] == other
     assert blocks["bsl-ls"]["env"]["JAVA"] == java.as_posix()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal entry point")
+@pytest.mark.parametrize(("typed", "flags", "expected"), [
+    ("yes", (), "on"),
+    ("no", (), "off"),
+    ("", ("--non-interactive",), None),
+])
+def test_shell_bootstrap_offers_mentor_in_project_terminal(tmp_path, typed, flags, expected):
+    import pty
+    import shutil
+
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash unavailable")
+    home, work, tools = [tmp_path / name for name in ("mentor-home", "work", "tools")]
+    for item in (home, work, tools):
+        item.mkdir()
+    (tools / "python3").symlink_to(sys.executable)
+    state = home / "mentor-state.json"
+    env = {"PATH": os.pathsep.join((str(tools), "/bin", "/usr/bin")),
+           "HOME": str(home), "USERPROFILE": str(home), "PYTHONDONTWRITEBYTECODE": "1",
+           "AI_MENTOR_STATE": str(state)}
+    args = [bash, str(ROOT / "onboard/onboard.sh"), "--workdir", str(work), "--no-codex", *flags]
+
+    def boot(answer):
+        master, slave = pty.openpty()
+        try:
+            if answer is not None:
+                os.write(master, (answer + "\n").encode())
+            return subprocess.run(args, cwd=work, env=env, stdin=slave, capture_output=True,
+                                  timeout=15, check=False)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    first = boot(typed)
+    assert first.returncode == 0, first.stderr.decode()
+    prompt = "Включить наставника по работе с ИИ"
+    if expected is None:
+        assert prompt not in first.stdout.decode()
+        assert not state.exists()
+    else:
+        assert first.stdout.decode().count(prompt) == 1
+        assert json.loads(state.read_text())["mode"] == expected
+        saved = state.read_bytes()
+        repeat = boot(None)
+        assert repeat.returncode == 0 and prompt not in repeat.stdout.decode()
+        assert state.read_bytes() == saved
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX entry point")
+def test_shell_bootstrap_mentor_handoff_is_explicit_and_never_enables(tmp_path):
+    import shutil
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash unavailable")
+    home, work, tools = [tmp_path / name for name in ("handoff-home", "work", "tools")]
+    for item in (home, work, tools):
+        item.mkdir()
+    (tools / "python3").symlink_to(sys.executable)
+    state = home / "mentor-state.json"
+    env = {"PATH": os.pathsep.join((str(tools), "/bin", "/usr/bin")),
+           "HOME": str(home), "USERPROFILE": str(home), "PYTHONDONTWRITEBYTECODE": "1",
+           "AI_MENTOR_STATE": str(state)}
+    args = [bash, str(ROOT / "onboard/onboard.sh"), "--workdir", str(work)]
+    def boot(*flags):
+        return subprocess.run([*args, *flags], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=15, check=True).stdout.decode()
+    assert "ВОПРОС ЧЕЛОВЕКУ" not in boot("--with-mentor", "--non-interactive")
+    assert not state.exists()
+    assert "ВОПРОС ЧЕЛОВЕКУ" not in boot()
+    assert not state.exists()
+    assert boot("--with-mentor").count("ВОПРОС ЧЕЛОВЕКУ") == 1
+    assert json.loads(state.read_text())["mode"] == "off"
