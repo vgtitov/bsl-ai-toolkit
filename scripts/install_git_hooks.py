@@ -18,7 +18,8 @@
 
 Запуск:  uv run scripts/install_git_hooks.py   (или python scripts/install_git_hooks.py)
 """
-import os, shutil, subprocess, sys
+import hashlib
+import os, shutil, stat, subprocess, sys
 from pathlib import Path
 
 # Windows-консоль по умолчанию cp1251 — печать '→'/'—'/кириллицы роняет скрипт. Принудительно UTF-8.
@@ -31,14 +32,24 @@ for _s in (sys.stdout, sys.stderr):
 MARKER = "claude-no-coauthor"
 SRC = Path(__file__).resolve().parent / "git-hooks"
 
+# SHA-256 of Git LFS v3.7.1 standard pre-push and the three historical
+# upgradeable templates declared alongside it, without a final newline:
+# https://github.com/git-lfs/git-lfs/blob/v3.7.1/lfs/hook.go
+_STOCK_LFS_SHA256 = frozenset({
+    "0cec8476701cd9644b35273cacf2739593159d623499cec50e4c80cf0f454351",
+    "18e813a35716d552c7e74bfc94ec37072671a9c337317649668b3f0de19457df",
+    "911a6ef2ce82426869f449da86b8ca5f7cb6205dfd8236b35ef277b26aef9fed",
+    "86afd373bb0831aa263729fb1ce95bcb83ed7fb8f13711af36352d6d8b5379ee",
+})
+
 
 def is_stock_lfs_hook(name, content):
-    """Это штатный pre-push, поставленный `git lfs install`, без наших правок?
-
-    Признак: вызывает `git lfs pre-push` и не содержит нашего маркера. Такой хук можно заменить —
-    наш pre-push сам вызывает git lfs pre-push, поведение LFS сохраняется.
-    """
-    return name == "pre-push" and "git lfs pre-push" in content and MARKER not in content
+    """Распознать только целиком известный шаблон, не команду внутри обёртки."""
+    if name != "pre-push":
+        return False
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    canonical = data.replace(b"\r\n", b"\n").removesuffix(b"\n")
+    return hashlib.sha256(canonical).hexdigest() in _STOCK_LFS_SHA256
 
 
 def gget(key):
@@ -48,6 +59,17 @@ def gget(key):
 
 def gset(key, value):
     subprocess.run(["git", "config", "--global", key, value], capture_output=True, text=True)
+
+
+def _target_stat(target):
+    try:
+        return target.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _special_target(entry):
+    return entry is not None and (not stat.S_ISREG(entry.st_mode) or entry.st_nlink > 1)
 
 
 def main():
@@ -63,28 +85,41 @@ def main():
         gset("core.hooksPath", dst.as_posix())
         print(f"[ok] core.hooksPath = {dst.as_posix()}")
     dst.mkdir(parents=True, exist_ok=True)
+    skipped = []
 
     for src_hook in SRC.iterdir():
         if not src_hook.is_file():
             continue
         target = dst / src_hook.name
-        if target.exists():
-            cur = target.read_text(encoding="utf-8", errors="ignore")
+        existing = _target_stat(target)
+        if _special_target(existing):
+            skipped.append(src_hook.name)
+            print(f"[!] {src_hook.name}: специальный файл или ссылка — не затираю.", file=sys.stderr)
+            continue
+        if existing is not None:
+            cur_bytes = target.read_bytes()
+            try:
+                cur = cur_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                skipped.append(src_hook.name)
+                print(f"[!] {src_hook.name}: не UTF-8 — не затираю.", file=sys.stderr)
+                continue
             if MARKER in cur:
                 # Наш же хук: ОБНОВЛЯЕМ, а не пропускаем. Раньше установка на машине с уже
                 # стоящим хуком тихо ничего не делала, и новые версии (например гейт метаданных
                 # в pre-push) до разработчика не доезжали — обновление toolkit выглядело успешным,
                 # а проверка оставалась старой.
-                if cur == src_hook.read_text(encoding="utf-8", errors="ignore"):
+                if cur_bytes.replace(b"\r\n", b"\n") == src_hook.read_bytes().replace(b"\r\n", b"\n"):
                     print(f"[ok] {src_hook.name}: уже актуален")
                     continue
                 print(f"[i] {src_hook.name}: обновляю нашу версию хука")
-            elif is_stock_lfs_hook(src_hook.name, cur):
+            elif is_stock_lfs_hook(src_hook.name, cur_bytes):
                 # Штатный хук от `git lfs install` есть почти на каждой машине. Наш pre-push сам
                 # вызывает git lfs pre-push, поэтому замена ничего не ломает, а иначе установка
                 # молча не состоялась бы у всех, у кого настроен LFS.
                 print(f"[i] {src_hook.name}: заменяю штатный хук Git LFS (наш сам вызывает git lfs pre-push)")
             else:
+                skipped.append(src_hook.name)
                 print(f"[!] {src_hook.name}: на машине уже есть ДРУГОЙ хук — не затираю. "
                       f"Допиши строку фильтрации из {src_hook} вручную или объедини.", file=sys.stderr)
                 continue
@@ -99,12 +134,21 @@ def main():
     # работает в любом репозитории с исходниками EDT без настройки в самом репозитории.
     gate = Path(__file__).resolve().parent / "check_metadata_regression.py"
     if gate.is_file():
-        shutil.copyfile(gate, dst / gate.name)
-        print(f"[ok] гейт метаданных -> {(dst / gate.name).as_posix()} "
-              f"(выключить в репозитории: git config hooks.metadataGate false)")
+        target = dst / gate.name
+        if _special_target(_target_stat(target)):
+            skipped.append(gate.name)
+            print(f"[!] {gate.name}: специальный файл или ссылка — не затираю.", file=sys.stderr)
+        else:
+            shutil.copyfile(gate, target)
+            print(f"[ok] гейт метаданных -> {target.as_posix()} "
+                  f"(выключить в репозитории: git config hooks.metadataGate false)")
 
-    print("[готово] коммиты из Claude Code теперь без соавторства/атрибуции Claude. "
-          "Идентичность площадок и токен push — см. docs/git.md.")
+    if skipped:
+        print("[!] Часть существующих файлов оставлена без изменений: "
+              + ", ".join(sorted(skipped)) + ". Проверьте, какие проверки сейчас активны.", file=sys.stderr)
+    else:
+        print("[готово] коммиты из Claude Code теперь без соавторства/атрибуции Claude. "
+              "Идентичность площадок и токен push — см. docs/git.md.")
     return 0
 
 
