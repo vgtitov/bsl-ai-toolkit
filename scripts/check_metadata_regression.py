@@ -29,7 +29,7 @@ IDE держит модель конфигурации в памяти и при
 Запуск (в корне репозитория с исходниками):
   python scripts/check_metadata_regression.py                       # HEAD против origin/develop (или origin/main)
   python scripts/check_metadata_regression.py --base origin/main
-  python scripts/check_metadata_regression.py --base A --head B
+  python scripts/check_metadata_regression.py --base refs/heads/A --head B
   python scripts/check_metadata_regression.py --allow "СтарыйРеквизит"   # осознанное удаление
   python scripts/check_metadata_regression.py --selftest             # самопроверка на временном репозитории
 
@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,42 @@ def git(*args: str) -> tuple[str, int]:
 
 def ref_exists(ref: str) -> bool:
     return git("rev-parse", "--verify", "--quiet", ref)[1] == 0
+
+
+def configured_base() -> str | None:
+    # NUL-delimited: never trim a malformed value into a valid ref.
+    result = subprocess.run(
+        ("git", "config", "--local", "--null", "--get-all", "hooks.metadataGateBase"),
+        capture_output=True, text=True, encoding="utf-8", errors="strict",
+    )
+    if result.returncode == 1 and not result.stdout:
+        return None
+    if result.returncode or result.stdout.count("\0") != 1 or not result.stdout.endswith("\0"):
+        raise ValueError("задайте ровно одно локальное значение hooks.metadataGateBase")
+    return result.stdout[:-1]
+
+
+def resolve_explicit_base(ref: str) -> str:
+    """Resolve one literal branch/ref or full commit ID without ambiguous Git DWIM."""
+    if not ref or ref.startswith("-") or not ref.isprintable():
+        raise ValueError("некорректное значение базы: нужна ветка/ref или полный SHA коммита")
+    if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", ref):
+        refs = [ref]
+    else:
+        if git("check-ref-format", "--allow-onelevel", ref)[1]:
+            raise ValueError("некорректное значение базы: нужна ветка/ref или полный SHA коммита")
+        candidates = [ref] if ref.startswith("refs/") else [
+            f"refs/heads/{ref}", f"refs/remotes/{ref}"
+        ]
+        refs = [r for r in candidates if git("show-ref", "--verify", "--quiet", r)[1] == 0]
+    if len(refs) > 1:
+        raise ValueError(f"неоднозначная база {ref!r}; укажите полный refs/heads/... или refs/remotes/...")
+    if refs:
+        sha, rc = git("rev-parse", "--verify", "--quiet", refs[0] + "^{commit}")
+        if rc == 0 and sha:
+            return sha
+    raise ValueError(f"не найдена база {ref!r} (коммит); обновите локальные ссылки через git fetch "
+                     "или исправьте --base / hooks.metadataGateBase")
 
 
 def file_at(ref: str, path: str) -> str | None:
@@ -267,7 +304,7 @@ def selftest() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Гейт от молчаливой потери метаданных и прав 1С")
     parser.add_argument("--base", default=None,
-                        help="ревизия-эталон (по умолчанию origin/develop, иначе origin/main)")
+                        help="ветка/ref или полный SHA (затем hooks.metadataGateBase, затем origin/develop или origin/main)")
     parser.add_argument("--head", default="HEAD", help="проверяемая ревизия (по умолчанию HEAD)")
     parser.add_argument("--allow", action="append", default=[],
                         help="имя объекта/права, удаление которого осознанно (можно повторять)")
@@ -280,17 +317,24 @@ def main() -> int:
     if args.selftest:
         return selftest()
 
-    if args.base is None:
-        args.base = next((r for r in ("origin/develop", "origin/main") if ref_exists(r)), "origin/develop")
-
     if git("rev-parse", "--git-dir")[1] != 0:
         print("ОШИБКА: запускать в корне git-репозитория", file=sys.stderr)
         return 2
-    for ref in (args.base, args.head):
-        if not ref_exists(ref):
-            print(f"ОШИБКА: не найдена ревизия '{ref}'. Сделайте git fetch или укажите --base.",
-                  file=sys.stderr)
-            return 2
+    try:
+        base_ref = args.base if args.base is not None else configured_base()
+        if base_ref is None:
+            base_ref = next((r for r in ("origin/develop", "origin/main") if ref_exists(r)), "origin/develop")
+            args.base = base_ref
+            if not ref_exists(args.base):
+                raise ValueError(f"не найдена ревизия {args.base!r}; сделайте git fetch или укажите --base")
+        else:
+            args.base = resolve_explicit_base(base_ref)
+    except ValueError as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return 2
+    if not ref_exists(args.head):
+        print(f"ОШИБКА: не найдена ревизия {args.head!r}. Проверьте --head.", file=sys.stderr)
+        return 2
 
     allow = set(args.allow)
     problems: list[str] = []
@@ -352,10 +396,10 @@ def main() -> int:
             problems.append(f"ВЕРНУЛСЯ УДАЛЁННЫЙ КАТАЛОГ: {prefix} — его приносят слияния из старых ветвей")
 
     if not problems:
-        print(f"[metadata-gate] чисто: {args.head} против {args.base} — потерь нет")
+        print(f"[metadata-gate] чисто: {args.head} против {base_ref} — потерь нет")
         return 0
 
-    print(f"[metadata-gate] НАЙДЕНО: {len(problems)}  ({args.head} против {args.base})\n")
+    print(f"[metadata-gate] НАЙДЕНО: {len(problems)}  ({args.head} против {base_ref})\n")
     for problem in problems:
         print("  " + problem)
     print(f"\nПочти всегда причина одна: EDT перезаписал файл из устаревшей модели.")
