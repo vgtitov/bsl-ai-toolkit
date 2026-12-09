@@ -23,7 +23,8 @@ bash onboard/onboard.sh --no-ponytail          # без плагина
 .\onboard\onboard.ps1 -PonytailMode full
 .\onboard\onboard.ps1 -NoPonytail
 ```
-`scripts/update.sh` / `update.ps1` тоже ставят Ponytail (кроме тех, кто выключил его руками); пропустить: `AI_TOOLKIT_NO_PONYTAIL=1`.
+`scripts/update.sh` / `update.ps1` ставят Ponytail только при явном `AI_TOOLKIT_ENABLE_OPTIONAL=1`; запретить
+его даже тогда: `AI_TOOLKIT_NO_PONYTAIL=1`.
 
 Повторный запуск безопасен: плагин ставится штатными `claude plugin` / `codex plugin`, чужие настройки не
 трогаются. Режим пишется в `~/.config/ponytail/config.json`, только если его там ещё нет; сменить потом —
@@ -44,7 +45,7 @@ bash onboard/onboard.sh --no-ponytail          # без плагина
 
 Stop-хук `scripts/discipline_gate.py` не даёт закончить ход «на словах»: код изменён без проверки (тесты, BSL LS,
 смоук, линтер), ход кончается обещанием без действия, «готово» в не-код задаче без файла и источников.
-Смотрит только текущий ход. Ставится установщиком и обновлением в `~/.claude/settings.json`, работает во всех
+Смотрит только текущий ход. Ставится установщиком, а обновлением — только при явном `AI_TOOLKIT_ENABLE_OPTIONAL=1`, в `~/.claude/settings.json`, работает во всех
 проектах. Режим — `AI_TOOLKIT_DISCIPLINE`: `warn` по умолчанию (предупреждение), `enforce` (вернуть модель
 доделывать), `off`. Не ставить: `--no-discipline` / `-NoDiscipline` при онбординге, `AI_TOOLKIT_NO_DISCIPLINE=1` при обновлении.
 Выключить насовсем: `"env": {"AI_TOOLKIT_DISCIPLINE": "off"}` в своих настройках, установщик его не перебивает.
@@ -82,15 +83,15 @@ Claude не проверяет сам себя: ревью и проверку �
 Та же строка выводится в `status`. Без единого настроенного звена честный вывод: «не проверено: настрой хотя бы одно».
 
 **По умолчанию второе мнение даёт M365 Copilot** (лимитов у всех много, данные уже в корпоративном контуре):
-онбординг и обновление проверяют Microsoft Edge, через который работает адаптер (`scripts/copilot_setup.py`), вход в M365 делается один раз
+онбординг и явно выбранное `AI_TOOLKIT_ENABLE_OPTIONAL=1` проверяют Microsoft Edge, через который работает адаптер (`scripts/copilot_setup.py`), вход в M365 делается один раз
 (`python scripts/copilot_setup.py --login`, откроется окно). Codex — для продвинутого (`--risk critical`) и
 резервом. Не ставить: `--no-copilot` / `-NoCopilot`, `AI_TOOLKIT_NO_COPILOT=1` при обновлении.
 
-Codex ставится онбордингом и обновлением (`scripts/codex_setup.py`: официальный плагин
+Codex ставится онбордингом и явно выбранным обновлением (`AI_TOOLKIT_ENABLE_OPTIONAL=1`) (`scripts/codex_setup.py`: официальный плагин
 [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) и CLI через npm). Подходит любой план
 ChatGPT, включая бесплатный: вход один раз `codex login`. Для рабочего кода выключи обучение:
 ChatGPT → Settings → Data Controls → Improve the model for everyone → Off. OpenAI не работает в части стран
 (в том числе РФ и РБ): `codex_setup.py --check` отличает геоблок от сбоя сети, нужен корпоративный VPN.
 Не ставить: `--no-codex` / `-NoCodex`, `AI_TOOLKIT_NO_CODEX=1` при обновлении.
-`uninstall`/`remove` не годятся: следующее обновление поставит плагин снова. На время сессии — `stop ponytail`.
-
+`uninstall`/`remove` не будут отменены обычным update: он не запускает этот шаг без `AI_TOOLKIT_ENABLE_OPTIONAL=1`.
+При явно выбранном обновлении действуют `AI_TOOLKIT_NO_CODEX=1` и остальные `AI_TOOLKIT_NO_*` запреты. На время сессии — `stop ponytail`.
