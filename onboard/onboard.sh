@@ -1,28 +1,32 @@
 #!/usr/bin/env bash
 # Bootstrap окружения Claude Code для разработки 1С. Идемпотентный. Org-agnostic. macOS/Linux.
 # Запуск:  bash onboard/onboard.sh   [--srcdir <путь>]
-#          bash onboard/onboard.sh --ponytail-mode full   # режим Ponytail явно; без флага — по ONEC_ACTIVE_PROFILE:
-#                                                         # analyst → off, остальные и без профиля → lite
-#          bash onboard/onboard.sh --no-ponytail          # без плагина Ponytail (правило в AGENTS.md остаётся)
-#          bash onboard/onboard.sh --no-discipline        # без хука дисциплины (иначе ставится, режим warn)
-#          bash onboard/onboard.sh --no-codex             # без Codex (плагин и CLI для второго мнения)
-#          bash onboard/onboard.sh --no-copilot           # без M365 Copilot (второе мнение по умолчанию)
-#          bash onboard/onboard.sh --opencode             # подключить адаптер для уже установленного OpenCode
+# Необязательно: --enable <central|data|ops|java-use|java-install|bsl-install|codex-review|copilot|ponytail|discipline|edt|git-hooks>
+# Неинтерактивный запуск не спрашивает; --non-interactive также выключает меню в терминале.
+# --probe-central разрешает TCP-проверку только при явном --enable central.
 set -euo pipefail
-WORKDIR="$(pwd)"; SRC_DIR="${ONEC_SRC_DIR:-$HOME/erp-src}"; WITH_PONYTAIL=1; PONYTAIL_MODE=""; WITH_DISCIPLINE=1; WITH_CODEX=1; WITH_COPILOT=1; WITH_OPENCODE=0
+WORKDIR="$(pwd)"; SRC_DIR="${ONEC_SRC_DIR:-$HOME/erp-src}"; PONYTAIL_MODE=""; WITH_DISCIPLINE=0; WITH_OPENCODE=0
+WITH_PONYTAIL=0; WITH_CODEX=0; WITH_COPILOT=0; WITH_BSL_INSTALL=0; WITH_MENTOR=0; WITH_GIT_HOOKS=0
+NO_PONYTAIL=0; NO_CODEX=0; NO_COPILOT=0; NO_DISCIPLINE=0; MENU=1; PROBE=0; SELECTED=(); DECLINED=()
 while [ $# -gt 0 ]; do case "$1" in
   --srcdir) SRC_DIR="$2"; shift 2;;
   --workdir) WORKDIR="$2"; shift 2;;
-  --no-ponytail) WITH_PONYTAIL=0; shift;;
-  --no-discipline) WITH_DISCIPLINE=0; shift;;
-  --no-codex) WITH_CODEX=0; shift;;
-  --no-copilot) WITH_COPILOT=0; shift;;
+  --enable) SELECTED+=("${2:?--enable: нужна опция}"); MENU=0; shift 2;;
+  --decline) DECLINED+=("${2:?--decline: нужна группа}"); MENU=0; shift 2;;
+  --non-interactive) MENU=0; shift;;
+  --probe-central) PROBE=1; MENU=0; shift;;
+  --no-ponytail) NO_PONYTAIL=1; MENU=0; shift;;
+  --no-discipline) NO_DISCIPLINE=1; shift;;
+  --no-codex) NO_CODEX=1; MENU=0; shift;;
+  --no-copilot) NO_COPILOT=1; MENU=0; shift;;
   --opencode) WITH_OPENCODE=1; shift;;
-  --ponytail-mode) PONYTAIL_MODE="${2:?--ponytail-mode: нужен off|lite|full|ultra}"; shift 2;;
+  --with-mentor) WITH_MENTOR=1; shift;;
+  --ponytail-mode) PONYTAIL_MODE="${2:?--ponytail-mode: нужен off|lite|full|ultra}"; MENU=0; shift 2;;
   *) echo "неизвестный аргумент: $1"; exit 1;;
 esac; done
-[ "$WITH_PONYTAIL" = 0 ] && [ -n "$PONYTAIL_MODE" ] && { echo "--no-ponytail и --ponytail-mode вместе не имеют смысла"; exit 1; }
+[ "$NO_PONYTAIL" = 1 ] && [ -n "$PONYTAIL_MODE" ] && { echo "--no-ponytail и --ponytail-mode вместе не имеют смысла"; exit 1; }
 case "$PONYTAIL_MODE" in ""|off|lite|full|ultra) ;; *) echo "--ponytail-mode: нужен off|lite|full|ultra"; exit 1;; esac
+[ -z "$PONYTAIL_MODE" ] || WITH_PONYTAIL=1
 
 say(){ printf '\n== %s ==\n' "$1"; }
 ok(){ printf '  [ok] %s\n' "$1"; }
@@ -31,10 +35,27 @@ warn(){ printf '  [!] %s\n' "$1"; }
 TEAM_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SKILLS_DST="$HOME/.claude/skills"
 
-say "1/6 Пререквизиты"
-for c in git uv java claude rg; do
-  if command -v "$c" >/dev/null 2>&1; then ok "$c"; else warn "$c не найден (доустанови)"; fi
+if command -v python3 >/dev/null 2>&1; then PYTHON=python3
+elif command -v python >/dev/null 2>&1; then PYTHON=python
+else warn "Python не найден; сначала установи Python ≥ 3.11"; exit 1; fi
+if [ "$MENU" = 1 ] && [ -t 0 ] && [ -t 2 ]; then
+  while IFS= read -r item; do SELECTED+=("$item"); done < <("$PYTHON" "$TEAM_DIR/scripts/onboard_integrations.py" --workdir "$WORKDIR" --menu-only)
+fi
+PROFILE_ARGS=(--workdir "$WORKDIR")
+for item in ${SELECTED[@]+"${SELECTED[@]}"}; do
+  PROFILE_ARGS+=(--enable "$item")
+  case "$item" in
+    ponytail) WITH_PONYTAIL=1;; codex-review) WITH_CODEX=1;; copilot) WITH_COPILOT=1;; bsl-install) WITH_BSL_INSTALL=1;; discipline) WITH_DISCIPLINE=1;; git-hooks) WITH_GIT_HOOKS=1;;
+  esac
 done
+for item in ${DECLINED[@]+"${DECLINED[@]}"}; do PROFILE_ARGS+=(--decline "$item"); done
+[ "$PROBE" = 0 ] || PROFILE_ARGS+=(--probe-central)
+[ "$NO_PONYTAIL" = 0 ] || WITH_PONYTAIL=0
+[ "$NO_CODEX" = 0 ] || WITH_CODEX=0
+[ "$NO_COPILOT" = 0 ] || WITH_COPILOT=0
+[ "$NO_DISCIPLINE" = 0 ] || WITH_DISCIPLINE=0
+say "Локальные инструменты и дополнительные подключения"
+ONEC_SRC_DIR="$SRC_DIR" "$PYTHON" "$TEAM_DIR/scripts/onboard_integrations.py" "${PROFILE_ARGS[@]}"
 
 say "2/6 Скиллы -> ~/.claude/skills"
 mkdir -p "$SKILLS_DST"
@@ -57,21 +78,29 @@ for d in "$TEAM_DIR"/core/skills/*/; do
 done
 [ "$found" = 1 ] || warn "в $TEAM_DIR/core/skills/ нет скиллов"
 
-say "3/6 Каталог исходников 1С: $SRC_DIR"
+if command -v codex >/dev/null 2>&1 && [ ! -e "$WORKDIR/.agents/skills" ]; then
+  mkdir -p "$WORKDIR/.agents/skills"
+  cp -R "$TEAM_DIR/core/skills/." "$WORKDIR/.agents/skills/"
+fi
+
+say "Каталог исходников 1С: $SRC_DIR"
 mkdir -p "$SRC_DIR"
 warn "Склонируй СВОИ репозитории конфигураций/расширений в $SRC_DIR (MCP подхватит их авто)."
 
 say "4/6 Деплой MCP чтения кода"
-cp "$TEAM_DIR/mcp/onec_mcp.py" "$SRC_DIR/onec_mcp.py"; ok "onec_mcp.py -> $SRC_DIR"
-if [ -f "$SRC_DIR/erp_mcp.py" ]; then rm -f "$SRC_DIR/erp_mcp.py"; ok "удалён легаси erp_mcp.py"; fi
+if [ ! -e "$SRC_DIR/onec_mcp.py" ] && [ ! -L "$SRC_DIR/onec_mcp.py" ]; then
+  cp "$TEAM_DIR/mcp/onec_mcp.py" "$SRC_DIR/onec_mcp.py"; ok "onec_mcp.py -> $SRC_DIR"
+else
+  ok "существующий onec_mcp.py оставлен без изменений"
+fi
 
-say "5/7 Сборка конфигов из core/ + профиль .mcp.json, CLAUDE.md, AGENTS.md -> $WORKDIR"
-sh "$TEAM_DIR/build.sh" claude >/dev/null 2>&1 || warn "build.sh пропущен (проверь вручную)"
-for file in .mcp.json CLAUDE.md AGENTS.md; do
-  if [ ! "$TEAM_DIR/$file" -ef "$WORKDIR/$file" ]; then
-    cp "$TEAM_DIR/$file" "$WORKDIR/$file"
-  fi
-done
+say "Правила для Claude и Codex -> $WORKDIR"
+if [ ! -e "$WORKDIR/AGENTS.md" ] && [ ! -L "$WORKDIR/AGENTS.md" ]; then
+  cp "$TEAM_DIR/core/AGENTS.md" "$WORKDIR/AGENTS.md"
+fi
+if [ ! -e "$WORKDIR/CLAUDE.md" ] && [ ! -L "$WORKDIR/CLAUDE.md" ]; then
+  cp "$TEAM_DIR/CLAUDE.md" "$WORKDIR/CLAUDE.md"
+fi
 if [ "$WITH_OPENCODE" = 1 ]; then
   opencode_plugin=".opencode/plugins/onec-toolkit.js"
   if [ ! "$TEAM_DIR/$opencode_plugin" -ef "$WORKDIR/$opencode_plugin" ]; then
@@ -79,28 +108,20 @@ if [ "$WITH_OPENCODE" = 1 ]; then
     cp "$TEAM_DIR/adapters/opencode/onec-toolkit.js" "$WORKDIR/$opencode_plugin"
   fi
 fi
-ok "профиль + правила (AGENTS.md + CLAUDE.md, сгенерированы из core/)"
-# Источник onec-code: local по умолчанию; central — если задан ONEC_MCP_URL и центр доступен (подключение — set_token, ниже).
-if command -v uv >/dev/null 2>&1; then
-  uv run "$TEAM_DIR/scripts/switch_source.py" --mode "${ONEC_MCP_MODE:-auto}" --workdir "$WORKDIR" && ok "switch_source (${ONEC_MCP_MODE:-auto})" || warn "switch_source пропущен"
-else warn "uv не найден — switch_source пропущен (onec-code останется локальным)"; fi
-
 say "6/8 Переменные окружения"
 warn "Добавь в ~/.zshrc (или ~/.bashrc): export ONEC_SRC_DIR=\"$SRC_DIR\""
 warn "Для хуков из отдельного рабочего каталога: export ONEC_TOOLKIT_DIR=\"$TEAM_DIR\""
 warn "Все переменные и их назначение — в .env.example (скопируй в .env и заполни под контур). Полная таблица: docs/mcp-deploy-and-use.md."
 warn "Для onec-metadata (bin/1c-meta, правки метаданных по SSH): опц. ONEC_1CV8_BIN и ONEC_REMOTE_WORKDIR; нужны ssh/scp/tar на машине."
-warn "Центральный onec-code (если развёрнут в команде) — подключение одной командой (токен у тимлида): bash scripts/set_token.sh"
+if [ "$WITH_BSL_INSTALL" = 1 ]; then
+  say "Загрузка выбранных свободных инструментов BSL"
+  "$PYTHON" "$TEAM_DIR/scripts/detect_tools.py" --install || warn "detect_tools завершился с ошибкой"
+fi
 
-say "7/8 Платформа 1С и BSL-инструменты (поиск + скачивание свободных jar'ов)"
-if command -v uv >/dev/null 2>&1; then
-  uv run "$TEAM_DIR/scripts/detect_tools.py" --install && ok "detect_tools: платформа/BSL найдены/скачаны, env прописаны (мост BSL_LS_MCP — из mcp/bsl_ls_mcp.py)" || warn "detect_tools пропущен — запусти: uv run scripts/detect_tools.py --install"
-else warn "uv не найден — позже: python scripts/detect_tools.py --install"; fi
-
-say "8/8 Git: коммиты без соавторства Claude (commit-msg хук)"
-if command -v uv >/dev/null 2>&1; then
-  uv run "$TEAM_DIR/scripts/install_git_hooks.py" && ok "commit-msg хук поставлен" || warn "install_git_hooks пропущен — вручную: uv run scripts/install_git_hooks.py"
-else warn "uv не найден — поставь хук вручную: python scripts/install_git_hooks.py"; fi
+if [ "$WITH_GIT_HOOKS" = 1 ]; then
+  say "Установка выбранных глобальных Git-хуков"
+  "$PYTHON" "$TEAM_DIR/scripts/install_git_hooks.py" || warn "install_git_hooks завершился с ошибкой"
+fi
 
 if [ "$WITH_PONYTAIL" = 1 ]; then
   say "Ponytail (режим ${PONYTAIL_MODE:-по профилю ${ONEC_ACTIVE_PROFILE:-нет, lite}}; только код, документы не сокращает; отключить: --no-ponytail)"
@@ -124,20 +145,18 @@ if [ "$WITH_COPILOT" = 1 ]; then
   "${PY[@]}" "$TEAM_DIR/scripts/copilot_setup.py" || warn "copilot_setup с ошибкой (не критично)"
 fi
 
-if [ "$(cd "$WORKDIR" && pwd -P)" = "$(cd "$TEAM_DIR" && pwd -P)" ]; then
+if [ "$WITH_MENTOR" = 1 ] && [ "$(cd "$WORKDIR" && pwd -P)" = "$(cd "$TEAM_DIR" && pwd -P)" ]; then
   say "Наставник по работе с ИИ (один вопрос, по умолчанию выключен)"
   "${PY[@]}" "$TEAM_DIR/scripts/mentor.py" onboarding || true
-else  # хук наставника лежит в папке набора; в чужой workdir он не попадает
+elif [ "$WITH_MENTOR" = 1 ]; then # хук наставника лежит в папке набора; в чужой workdir он не попадает
   warn "Наставник по работе с ИИ работает в папке набора ($TEAM_DIR); включить там: /ai-mentor on"
 fi
 
 say "Готово. Ручные шаги"
 cat <<EOF
 [ ] Проставь версии под свою конфигурацию в core/skills/1c-dev/references/conventions-template.md (общие правила — в core/AGENTS.md).
-[ ] Заполни core/skills/1c-dev/references/conventions-template.md под свой проект.
-[ ] BSL-инструменты: detect_tools уже нашёл/скачал платформу/jar'ы и прописал env. Что [нет] — доложи и повтори uv run scripts/detect_tools.py (мост BSL_LS_MCP — из репо mcp/bsl_ls_mcp.py).
 [ ] Git-идентичность площадки и токен push — см. docs/git.md.
-[ ] Перезапусти Claude Code в $WORKDIR -> подтверди MCP.
+[ ] Перезапусти свой агент в $WORKDIR. В Claude подтверди профиль MCP; в Codex проверь правила, а MCP подключай отдельно.
 [ ] Второе мнение (ревью другой моделью): python scripts/second_opinion.py status — покажет, что настроено и как получить недостающее (docs/WORKFLOW_GUARDS.md).
 [ ] Self-test: спроси onec-code (find_object) — ответ по коду из $SRC_DIR (или из центра, если подключён).
 EOF

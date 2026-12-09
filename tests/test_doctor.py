@@ -163,3 +163,49 @@ def test_malformed_mcp_json_reports_fail_not_crash(tmp_path, monkeypatch, capsys
     out = capsys.readouterr().out
     assert "[FAIL] .mcp.json" in out
     assert "[FAIL] prereq java" not in out
+
+
+def test_local_only_never_resolves_or_probes_remote_mcp(tmp_path, monkeypatch, capsys):
+    import json
+    cfg = tmp_path / ".mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {"central": {
+        "type": "sse", "url": "https://private.example.test/mcp",
+        "headers": {"Authorization": "Bearer synthetic-private-token"},
+    }}}))
+    def forbidden(*args, **kwargs):
+        pytest.fail("live probe, resolved config or protection read in local-only mode")
+    monkeypatch.setattr(doctor, "_http_ok", forbidden)
+    monkeypatch.setattr(doctor, "plan_for_server", forbidden)
+    monkeypatch.setattr(doctor, "check_unsafe_action_protection", forbidden)
+    monkeypatch.setattr(doctor, "check_prereqs", lambda *args: [])
+    monkeypatch.setattr(doctor, "check_com_connector", lambda: [])
+    monkeypatch.setattr(doctor, "check_stuck_git_shells", lambda: [])
+    monkeypatch.setattr(doctor.sys, "argv", ["doctor", "--config", str(cfg), "--local-only"])
+    with pytest.raises(SystemExit) as exc:
+        doctor.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "связь не проверена" in out
+    assert "private.example" not in out and "synthetic-private-token" not in out
+
+
+def test_local_only_accepts_existing_absolute_java_outside_path(tmp_path, monkeypatch, capsys):
+    import json
+    java = tmp_path / ("java.exe" if doctor.os.name == "nt" else "java")
+    jar = tmp_path / "compiler.jar"
+    java.touch()
+    jar.touch()
+    cfg = tmp_path / ".mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {"bsl-platform": {
+        "type": "stdio", "command": str(java), "args": ["-jar", str(jar)],
+    }}}))
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: None if n == "java" else "/tool/" + n)
+    monkeypatch.setattr(doctor, "check_com_connector", lambda: [])
+    monkeypatch.setattr(doctor, "check_stuck_git_shells", lambda: [])
+    monkeypatch.setattr(doctor.sys, "argv", ["doctor", "--config", str(cfg), "--local-only"])
+    with pytest.raises(SystemExit) as exc:
+        doctor.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "[FAIL] prereq java" not in out
+    assert "[ OK ] mcp bsl-platform" in out
