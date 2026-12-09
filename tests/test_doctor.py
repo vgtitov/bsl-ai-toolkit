@@ -209,3 +209,171 @@ def test_local_only_accepts_existing_absolute_java_outside_path(tmp_path, monkey
     out = capsys.readouterr().out
     assert "[FAIL] prereq java" not in out
     assert "[ OK ] mcp bsl-platform" in out
+
+
+def _readiness(tmp_path, monkeypatch, capsys, *args):
+    project = tmp_path / "workspace"
+    project.mkdir(exist_ok=True)
+    monkeypatch.setattr(doctor.sys, "argv", ["doctor", "--readiness", "--workdir", str(project),
+                                             "--format", "json", *args])
+    with pytest.raises(SystemExit) as exc:
+        doctor.main()
+    assert exc.value.code == 0
+    import json
+    return json.loads(capsys.readouterr().out)
+
+
+def test_wrong_root_and_codex_does_not_count_claude_mcp(tmp_path, monkeypatch, capsys):
+    import json
+    project = tmp_path / "workspace"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("rules for another project")
+    (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"onec-code": {
+        "type": "http", "url": "https://private.example.test/mcp", "headers": {"X-Token": "sensitive"}
+    }}}))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "check_server", lambda *a: pytest.fail("live MCP"))
+    info = _readiness(tmp_path, monkeypatch, capsys, "--agent", "codex")
+    assert info["workspace"]["status"] == "different_root"
+    assert info["workspace"]["session_verified"] is False
+    assert info["agents"]["codex"]["mcp"]["status"] == "not_connected"
+    assert info["agents"]["codex"]["rules"]["status"] == "custom_unchecked"
+    assert info["optional"]["git-hooks"]["status"] == "not_selected"
+    assert info["optional"]["codex-review"]["status"] == "not_selected"
+    assert "private.example" not in repr(info) and "sensitive" not in repr(info)
+
+
+def test_claude_readiness_proves_only_artifacts_and_preserves_overrides(tmp_path, monkeypatch, capsys):
+    import json
+    from pathlib import Path
+    root = Path(doctor.__file__).resolve().parents[1]
+    project = tmp_path / "workspace"
+    project.mkdir()
+    (project / ".git").write_text("gitdir: synthetic-worktree")
+    nested = project / "notes"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    (project / "CLAUDE.md").write_bytes((root / "CLAUDE.md").read_bytes())
+    original = "local override, not Toolkit"
+    (project / "AGENTS.md").write_text(original)
+    (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"onec-code": {"type": "stdio", "command": "uv"}}}))
+    report = _readiness(tmp_path, monkeypatch, capsys, "--agent", "claude")
+    assert report["workspace"]["status"] == "matching_root_unchecked"
+    assert report["agents"]["claude"]["rules"]["status"] == "custom_unchecked"
+    assert report["agents"]["claude"]["mcp"]["status"] == "configured_unchecked"
+    assert (project / "AGENTS.md").read_text() == original
+    assert not (project / ".claude").exists()
+
+
+def test_explicit_git_hooks_and_plugin_inspect_only_local_metadata(tmp_path, monkeypatch, capsys):
+    import json
+    from pathlib import Path
+    homes = tmp_path / "isolated-cfg"
+    state = homes / ".claude"
+    registry = state / "plugins"
+    registry.mkdir(parents=True)
+    (state / "settings.json").write_text(json.dumps({"enabledPlugins": {"codex@openai-codex": True}}))
+    (registry / "installed_plugins.json").write_text(json.dumps({"plugins": {"codex@openai-codex": [{}]}}))
+    monkeypatch.setattr(Path, "home", lambda: homes)
+    seen = []
+    def hook_root(target):
+        seen.append(target)
+        return tmp_path / "missing-hooks"
+    monkeypatch.setattr(doctor, "_workspace_git_hooks", hook_root, raising=False)
+    report = _readiness(tmp_path, monkeypatch, capsys, "--agent", "claude",
+                        "--expect", "git-hooks", "--expect", "codex-review")
+    assert seen == [tmp_path / "workspace"]
+    assert report["optional"]["git-hooks"]["status"] == "not_connected"
+    assert report["optional"]["codex-review"]["status"] == "configured_unchecked"
+
+
+def test_codex_local_config_and_nested_target_remain_distinct(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "workspace"
+    project.mkdir()
+    (tmp_path / ".git").mkdir()
+    (project / ".codex").mkdir()
+    (project / ".codex/config.toml").write_text('[mcp_servers.onec-code]\ncommand = "uv"\n')
+    monkeypatch.setattr(doctor, "_workspace_git_hooks", lambda *a: pytest.fail("unselected hooks inspected"))
+    report = _readiness(tmp_path, monkeypatch, capsys, "--agent", "codex", "--session-root", str(project))
+    assert report["workspace"]["status"] == "target_under_project_root"
+    assert report["workspace"]["root_hint"] == str(tmp_path)
+    assert report["agents"]["codex"]["mcp"]["status"] == "configured_unchecked"
+
+
+def test_explicit_opened_subdirectory_is_not_claimed_as_project_root(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "workspace"
+    project.mkdir()
+    (project / ".git").mkdir()
+    subdir = project / "nested"
+    subdir.mkdir()
+    result = _readiness(tmp_path, monkeypatch, capsys, "--agent", "claude",
+                        "--session-root", str(subdir))
+    assert result["workspace"]["opened_hint"] == str(subdir)
+    assert result["workspace"]["status"] == "different_root"
+
+
+def test_workspace_config_rejects_non_regular_file_before_open(tmp_path, monkeypatch):
+    from pathlib import Path
+    if not hasattr(doctor.os, "mkfifo"):
+        pytest.skip("FIFO unavailable")
+    path = tmp_path / "fake.json"
+    doctor.os.mkfifo(path)
+    original = Path.open
+    def forbidden_read(self, *args, **kwargs):
+        if self == path:
+            pytest.fail("read attempted before regular-file check")
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", forbidden_read)
+    assert doctor._workspace_config(path) is None
+
+
+def test_workspace_git_hook_paths_never_start_git(tmp_path, monkeypatch):
+    project, home = tmp_path / "repo", tmp_path / "fakehome"
+    project.mkdir()
+    home.mkdir()
+    git_dir = project / ".git"
+    git_dir.mkdir()
+    monkeypatch.setattr(doctor.Path, "home", lambda: home)
+    monkeypatch.setattr(doctor.shutil, "which", lambda n: "/synthetic/bin/" + n)
+    monkeypatch.setattr(doctor.subprocess, "run", lambda *a, **k: pytest.fail("Git process started"))
+    (git_dir / "config").write_text("[include]\npath = private.config\n")
+    assert doctor._workspace_git_hooks(project) is None
+
+
+def test_macos_hook_probe_reports_local_unambiguous_artifacts(tmp_path, monkeypatch):
+    project, home = tmp_path / "repo", tmp_path / "fakehome"
+    project.mkdir()
+    home.mkdir()
+    (project / ".git").mkdir()
+    monkeypatch.setattr(doctor.Path, "home", lambda: home)
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    for key in list(doctor.os.environ):
+        if key.startswith("GIT_CONFIG") or key in {"GIT_DIR", "GIT_WORK_TREE"}:
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    original = doctor._small_text
+    def system_config(path):
+        if path == doctor.Path("/private/etc/gitconfig"):
+            raise FileNotFoundError
+        if path == doctor.Path("/etc/gitconfig"):
+            raise ValueError("stock macOS /etc symlink")
+        return original(path)
+    monkeypatch.setattr(doctor, "_small_text", system_config)
+    (project / ".git" / "config").write_text("[Core]\n hooksPath = .githooks\n")
+    assert doctor._workspace_git_hooks(project) == project / ".githooks"
+
+
+def test_workspace_skills_expose_version_mismatch_without_content(tmp_path):
+    base, target = tmp_path / "toolkit", tmp_path / "workspace"
+    source = base / "core/skills/demo/SKILL.md"
+    current = target / ".agents/skills/demo/SKILL.md"
+    source.parent.mkdir(parents=True)
+    current.parent.mkdir(parents=True)
+    source.write_text("current Toolkit skill")
+    original = "local override sentinel must not be disclosed"
+    current.write_text(original)
+    result = doctor._workspace_skills(base, target, "codex")
+    assert result["status"] == "custom_unchecked"
+    assert result["different_count"] == 1
+    assert "sentinel" not in repr(result)
+    assert current.read_text() == original

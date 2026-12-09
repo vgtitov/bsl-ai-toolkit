@@ -11,11 +11,13 @@
 Код возврата: 0 если нет КРАСНЫХ, иначе 1.
 """
 import argparse
+import configparser
 import json
 import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import urllib.request
@@ -367,6 +369,281 @@ def check_server(plan: dict, env: dict):
     return (OK, f"mcp {name} (stdio)", "команда и файл на месте")
 
 
+def _workspace_root(path):
+    """Match a worktree (.git can be a file) without invoking Git or reading its configs."""
+    for candidate in (path, *path.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return path
+
+
+def _is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _regular_local_file(path):
+    if str(path).startswith(("//", "\\")):
+        raise ValueError("network path")
+    for parent in reversed(path.parents):
+        if _is_link(parent.lstat()):
+            raise ValueError("linked directory")
+    info = path.lstat()
+    if _is_link(info) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("not a regular local file")
+    return True
+
+
+def _small_text(path):
+    _regular_local_file(path)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, encoding="utf-8-sig") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("not a regular local file")
+        text = file.read(1024 * 1024 + 1)
+    if len(text) > 1024 * 1024:
+        raise ValueError("configuration too large")
+    return text
+
+
+def _local_file_present(path):
+    try:
+        return _regular_local_file(path)
+    except (OSError, ValueError):
+        return False
+
+
+def _workspace_config(path):
+    try:
+        if path.suffix == ".toml":
+            import tomllib
+            data = tomllib.loads(_small_text(path))
+        else:
+            data = json.loads(_small_text(path))
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _workspace_rules(base, target, agent):
+    files = ("AGENTS.md", "CLAUDE.md") if agent == "claude" else ("AGENTS.md",)
+    missing, different = [], []
+    try:
+        for name in files:
+            try:
+                if _small_text(target / name) != _small_text(base / name):
+                    different.append(name)
+            except FileNotFoundError:
+                missing.append(name)
+    except (OSError, UnicodeError, ValueError):
+        return {"status": "not_checked", "action": "Проверь, читаются ли файлы правил проекта."}
+    if missing:
+        return {"status": "not_connected", "missing": missing,
+                "action": "Проверь вывод onboard с этим рабочим каталогом; не заменяй существующие правила."}
+    if different:
+        return {"status": "custom_unchecked", "custom": different,
+                "action": "Сохрани правила проекта; в клиенте проверь, что они подключают нужные правила Toolkit."}
+    return {"status": "artifact_unchecked",
+            "action": "В клиенте открой этот каталог и проверь, что правила прочитаны в новой сессии."}
+
+
+def _workspace_skills(base, target, agent):
+    source = base / "core" / "skills"
+    roots = [target / (".claude" if agent == "claude" else ".agents") / "skills"]
+    if agent == "claude":
+        roots.append(Path.home() / ".claude" / "skills")
+    required = {p.parent.name for p in source.glob("*/SKILL.md")}
+    if not required:
+        return {"status": "not_checked", "action": "Не найден каталог навыков исходного Toolkit."}
+    paths = {name: [root / name / "SKILL.md" for root in roots] for name in required}
+    project = {name for name, entries in paths.items() if _local_file_present(entries[0])}
+    visible = {name for name, entries in paths.items() if any(_local_file_present(p) for p in entries)}
+    missing = sorted(required - visible)
+    different, unreadable = set(), set()
+    for name in sorted(visible):
+        try:
+            expected = _small_text(source / name / "SKILL.md")
+            for installed in paths[name]:
+                if _local_file_present(installed) and _small_text(installed) != expected:
+                    different.add(name)
+        except (OSError, UnicodeError, ValueError):
+            unreadable.add(name)
+    if missing:
+        state, action = ("not_connected",
+                         "Повтори onboard в целевом каталоге: он добавит отсутствующие навыки без замены существующих.")
+    elif unreadable:
+        state, action = ("not_checked", "Не все файлы навыков читаются; проверь их локально.")
+    elif different:
+        state, action = ("custom_unchecked",
+                         "Часть SKILL.md отличается от текущего Toolkit. Сохрани локальные правки и проверь нужный навык в клиенте.")
+    else:
+        state, action = ("artifact_unchecked",
+                         "В новой сессии проверь доступность нужного навыка; файлы не доказывают его загрузку.")
+    return {"status": state, "project_count": len(project), "available_count": len(visible),
+            "expected_count": len(required), "missing": missing,
+            "different_count": len(different), "unreadable_count": len(unreadable), "action": action}
+
+
+def _workspace_mcp(target, agent):
+    path = target / ".mcp.json" if agent == "claude" else target / ".codex" / "config.toml"
+    cfg = _workspace_config(path)
+    if cfg is None:
+        return {"status": "not_checked", "action": "Проверь формат " + str(path.relative_to(target)) + "."}
+    servers = cfg.get("mcpServers" if agent == "claude" else "mcp_servers", {})
+    server = servers.get("onec-code") if isinstance(servers, dict) else None
+    if isinstance(server, dict) and server.get("enabled") is False:
+        return {"status": "not_connected", "action": "onec-code отключён в настройках этого проекта."}
+    if isinstance(server, dict) and (server.get("url") or server.get("command")):
+        return {"status": "configured_unchecked",
+                "action": "В выбранном клиенте проверь список MCP; внешний адрес не опрашивался."}
+    return {"status": "not_connected",
+            "action": ("Проверь MCP в Codex: .mcp.json относится к Claude, а не к конфигурации Codex."
+                       if agent == "codex" else "Проверь проектный .mcp.json и подтверждение MCP в Claude.")}
+
+
+def _workspace_git_hooks(target):
+    """Static hook location; do not start Git, source includes or inspect worktree pointers."""
+    git_dir = target / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink() or any(
+        name.startswith("GIT_CONFIG") or name in {"GIT_DIR", "GIT_WORK_TREE"} for name in os.environ
+    ):
+        return None
+    home = Path.home()
+    global_xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git" / "config"
+    system = (Path(os.environ.get("PROGRAMDATA") or "C:/ProgramData") / "Git" / "config"
+              if os.name == "nt" else Path("/private/etc/gitconfig" if sys.platform == "darwin" else "/etc/gitconfig"))
+    location = None
+    for path in (system, global_xdg, home / ".gitconfig", git_dir / "config"):
+        try:
+            cfg = configparser.RawConfigParser(strict=False)
+            cfg.read_string(_small_text(path))
+            if any(section.lower().startswith("include") for section in cfg.sections()):
+                return None
+            by_name = {section.casefold(): section for section in cfg.sections()}
+            if cfg.getboolean(by_name.get("extensions", "extensions"), "worktreeconfig", fallback=False):
+                return None
+            setting = cfg.get(by_name.get("core", "core"), "hookspath", fallback=None)
+            if setting is not None:
+                location = setting.strip().strip('"')
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, UnicodeError, configparser.Error):
+            return None
+    if location is None:
+        return git_dir / "hooks"
+    if not location or location.startswith(("//", "\\")):
+        return None
+    return target / Path(location).expanduser()
+
+
+def _workspace_optional(target, agents, expected):
+    result = {k: {"status": "not_selected"} for k in ("git-hooks", "codex-review", "discipline")}
+    if "git-hooks" in expected:
+        hooks = _workspace_git_hooks(target)
+        if hooks is None:
+            result["git-hooks"] = {"status": "not_checked", "action": "Укажи Git-корень и проверь core.hooksPath."}
+        else:
+            try:
+                files = ("commit-msg", "pre-commit", "pre-push")
+                present = [name for name in files if _local_file_present(hooks / name)
+                           and "claude-no-coauthor" in _small_text(hooks / name)[:1024]]
+            except (OSError, ValueError, UnicodeError):
+                present = []
+            result["git-hooks"] = {
+                "status": "artifact_unchecked" if len(present) == len(files) else "not_connected",
+                "present": present, "action": "Проверь выбранные хуки на отдельном тестовом коммите; проверка их не запускала.",
+            }
+    if {"codex-review", "discipline"} & expected and "claude" not in agents:
+        for name in sorted({"codex-review", "discipline"} & expected):
+            result[name] = {"status": "not_checked", "action": "Эта проверка относится к профилю Claude."}
+        return result
+    if {"codex-review", "discipline"} & expected:
+        home = Path.home() / ".claude"
+        project = target / ".claude"
+        settings = [_workspace_config(p) for p in
+                    (home / "settings.json", project / "settings.json", project / "settings.local.json")]
+        if "codex-review" in expected:
+            plugin = "codex@openai-codex"
+            enabled = None
+            for cfg in settings:
+                plugins = cfg.get("enabledPlugins") if cfg else None
+                if isinstance(plugins, dict) and plugin in plugins:
+                    enabled = plugins[plugin]
+            registry = _workspace_config(home / "plugins" / "installed_plugins.json")
+            installed = registry.get("plugins", {}) if registry else {}
+            result["codex-review"] = {
+                "status": ("not_checked" if registry is None or any(c is None for c in settings)
+                           else "configured_unchecked" if enabled is True and isinstance(installed, dict)
+                           and bool(installed.get(plugin)) else "not_connected"),
+                "action": "Проверь плагин в открытом Claude. Вход, сеть и второе мнение не проверялись.",
+            }
+        if "discipline" in expected:
+            def commands(cfg):
+                hooks = cfg.get("hooks", {}) if cfg else {}
+                entries = hooks.get("Stop", []) if isinstance(hooks, dict) else []
+                for item in entries if isinstance(entries, list) else []:
+                    if isinstance(item, dict) and isinstance(item.get("hooks"), list):
+                        yield from (h.get("command", "") for h in item["hooks"] if isinstance(h, dict))
+            found = any("discipline_gate.py" in c for cfg in settings for c in commands(cfg) if isinstance(c, str))
+            result["discipline"] = {
+                "status": "not_checked" if any(c is None for c in settings) else "configured_unchecked" if found else "not_connected",
+                "action": "Проверь выбранный Stop-хук в новой сессии Claude; он не запускался.",
+            }
+    return result
+
+
+def workspace_readiness(workdir, agent, expected, session_root=None):
+    if any(str(path).startswith(("//", "\\")) for path in (workdir, session_root) if path):
+        raise ValueError("readiness requires local paths")
+    target = workdir.resolve(strict=True)
+    if not target.is_dir():
+        raise ValueError("target is not a directory")
+    shell = (session_root or Path.cwd()).resolve(strict=True)
+    if not shell.is_dir():
+        raise ValueError("session root is not a directory")
+    actual_target = _workspace_root(target)
+    current = shell if session_root else _workspace_root(shell)
+    base = Path(__file__).resolve().parents[1]
+    agents = (agent,) if agent != "auto" else ("claude", "codex")
+    state = ("target_under_project_root" if actual_target != target else
+             "different_root" if current != target and shell != target else "matching_root_unchecked")
+    return {
+        "workspace": {"target": str(target), "root_hint": str(actual_target), "opened_hint": str(current),
+                      "status": state, "session_verified": False,
+                      "action": "Открой корень нужного проекта в выбранном клиенте. Путь терминала не доказывает, что сессия открыта там."},
+        "agents": {a: {"rules": _workspace_rules(base, target, a), "skills": _workspace_skills(base, target, a),
+                       "mcp": _workspace_mcp(target, a)} for a in agents},
+        "optional": _workspace_optional(target, agents, expected),
+    }
+
+
+def _print_readiness(report):
+    labels = {
+        "different_root": "указан другой открытый каталог", "target_under_project_root": "цель внутри Git-проекта, проверь выбор корня",
+        "matching_root_unchecked": "путь совпадает, загрузка в клиенте не проверена",
+        "artifact_unchecked": "файлы найдены, загрузка не проверена",
+        "configured_unchecked": "настроено, запуск не проверен",
+        "custom_unchecked": "локальная настройка, её подключение не проверено",
+        "not_connected": "не подключено", "not_selected": "не выбрано", "not_checked": "не проверено",
+    }
+    location = report["workspace"]
+    print(f"Цель: {location['target']}; открытый/текущий каталог: {location['opened_hint']}")
+    if location["root_hint"] != location["target"]:
+        print(f"Корень проекта: {location['root_hint']}")
+    print(f"Рабочий каталог: {labels[location['status']]}. {location['action']}")
+    for agent, rows in report["agents"].items():
+        for key, label in (("rules", "правила"), ("skills", "навыки"), ("mcp", "MCP")):
+            row = rows[key]
+            count = (f" ({row['project_count']} в проекте, {row['available_count']}/{row['expected_count']} всего, "
+                     f"отличается: {row['different_count']}, не прочитано: {row['unreadable_count']})"
+                     if key == "skills" and "expected_count" in row else "")
+            print(f"{agent} {label}: {labels[row['status']]}{count}. {row['action']}")
+    for name, row in report["optional"].items():
+        print(f"{name}: {labels[row['status']]}. {row.get('action', '')}".rstrip())
+
+
 def main():
     # Windows-консоль нередко в cp1251 → печать '≥'/кириллицы падала UnicodeEncodeError. Форсим UTF-8.
     for stream in (sys.stdout, sys.stderr):
@@ -381,7 +658,28 @@ def main():
     ap.add_argument("--base", help="строка соединения КОНКРЕТНОЙ базы — проверить её маску "
                                    "защиты от опасных действий (подключение не выполняется; "
                                    "по всем базам контура доктор не ходит намеренно)")
+    ap.add_argument("--readiness", action="store_true", help="проверить рабочий каталог и статические настройки, не запускать MCP")
+    ap.add_argument("--workdir", type=Path, help="целевой корень проекта для --readiness")
+    ap.add_argument("--session-root", type=Path, help="путь открытого клиентом каталога, если известен")
+    ap.add_argument("--agent", choices=("auto", "claude", "codex"), default="auto")
+    ap.add_argument("--expect", choices=("git-hooks", "codex-review", "discipline"), action="append", default=[])
+    ap.add_argument("--format", choices=("text", "json"), default="text")
     ns = ap.parse_args()
+    if ns.readiness:
+        if ns.config or ns.base:
+            ap.error("--readiness проверяет конфиги целевого проекта; --config и --base недоступны")
+        try:
+            report = workspace_readiness(ns.workdir or Path.cwd(), ns.agent, set(ns.expect), ns.session_root)
+        except (OSError, ValueError):
+            print("Рабочий каталог не проверен: укажи существующий локальный путь.", file=sys.stderr)
+            sys.exit(2)
+        if ns.format == "json":
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            _print_readiness(report)
+        sys.exit(0)
+    if ns.workdir or ns.session_root or ns.agent != "auto" or ns.expect or ns.format != "text":
+        ap.error("параметры рабочего каталога и клиента требуют --readiness")
     if ns.local_only and ns.base:
         ap.error("--base не используется с --local-only")
     env = dict(os.environ)

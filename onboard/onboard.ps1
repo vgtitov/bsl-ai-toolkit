@@ -15,6 +15,7 @@
 param(
   [string]$WorkDir = (Get-Location).Path,
   [string]$SrcDir  = $(if ($env:ONEC_SRC_DIR) { $env:ONEC_SRC_DIR } else { "$env:USERPROFILE\erp-src" }),
+  [ValidateSet('auto','claude','codex')][string]$Agent = 'auto',
   [switch]$NoPonytail,
   [switch]$NoDiscipline,
   [switch]$NoCodex,
@@ -58,41 +59,34 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Не удалось подготовить профиль MCP ($LASTEXITCODE)" }
 } finally { $env:ONEC_SRC_DIR = $oldSrc }
 
-Say "2/6 Скиллы -> ~/.claude/skills"
-New-Item -ItemType Directory -Force -Path $SkillsDst | Out-Null
-# generic: доедет всё, что лежит в skills/ (1c-dev, 1c-analyst, 1c-metadata, будущие).
-# Скилл перекладывается ЦЕЛИКОМ (удалённые upstream файлы не остаются), но references/local/
-# — слой ЛОКАЛИЗАЦИИ (docs/SKILL_LOCALIZATION.md) — сохраняется.
-$skillDirs = Get-ChildItem -Path (Join-Path $TeamDir 'core\skills') -Directory -ErrorAction SilentlyContinue
-if ($skillDirs) {
-  foreach ($d in $skillDirs) {
-    $dst = Join-Path $SkillsDst $d.Name
-    $local = Join-Path $dst 'references\local'
-    $keep = $null
-    if (Test-Path $local) {
-      $keep = Join-Path ([System.IO.Path]::GetTempPath()) ("skill-local-" + [System.Guid]::NewGuid().ToString('N'))
-      Copy-Item $local $keep -Recurse -Force
+function Add-MissingToolkitSkills([string]$Destination) {
+  foreach ($path in @($Destination, (Split-Path -Parent $Destination))) {
+    $entry = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    if ($entry -and ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      Warn "Связанный каталог навыков не изменён"
+      return
     }
-    if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
-    Copy-Item $d.FullName $SkillsDst -Recurse -Force
-    if ($keep) {
-      New-Item -ItemType Directory -Force -Path (Join-Path $dst 'references') | Out-Null
-      Copy-Item $keep (Join-Path $dst 'references\local') -Recurse -Force
-      Remove-Item $keep -Recurse -Force
-    }
-    Ok "скилл $($d.Name)"
   }
-} else { Warn "в $TeamDir\core\skills нет скиллов" }
+  New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+  $skillDirs = Get-ChildItem -Path (Join-Path $TeamDir 'core\skills') -Directory -ErrorAction SilentlyContinue
+  foreach ($d in $skillDirs) {
+    $dst = Join-Path $Destination $d.Name
+    if (-not (Get-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue)) {
+      Copy-Item $d.FullName $dst -Recurse
+      Ok "добавлен скилл $($d.Name)"
+    }
+  }
+}
 
-$codexSkills = Join-Path $WorkDir '.agents\skills'
-if ((Get-Command codex -ErrorAction SilentlyContinue) -and -not (Test-Path $codexSkills)) {
-  New-Item -ItemType Directory -Force -Path $codexSkills | Out-Null
-  Copy-Item (Join-Path $TeamDir 'core\skills\*') $codexSkills -Force -Recurse
+Say "Навыки: установка только отсутствующих, существующее сохраняется"
+Add-MissingToolkitSkills $SkillsDst
+if (Get-Command codex -ErrorAction SilentlyContinue) {
+  Add-MissingToolkitSkills (Join-Path $WorkDir '.agents\skills')
 }
 
 Say "Каталог исходников 1С: $SrcDir"
 New-Item -ItemType Directory -Force -Path $SrcDir | Out-Null
-Warn "Склонируй СВОИ репозитории конфигураций/расширений в $SrcDir (MCP подхватит их авто)."
+Ok "Выгрузки для локального поиска можно положить сюда, когда они понадобятся."
 
 Say "4/6 Деплой MCP чтения кода"
 $localEngine = Join-Path $SrcDir 'onec_mcp.py'
@@ -178,11 +172,21 @@ if (-not $NonInteractive -and ($WithMentor -or -not [Console]::IsInputRedirected
   } catch { Warn "Не удалось показать вопрос о наставнике" }
 }
 
-Say "Готово. Ручные шаги"
+Say "Готовность целевого каталога (не запуск клиентов)"
+$readyArgs = @('--readiness', '--workdir', $WorkDir, '--agent', $Agent)
+if ($Enable -contains 'git-hooks') { $readyArgs += @('--expect', 'git-hooks') }
+if (-not $NoDiscipline -and $Enable -contains 'discipline') { $readyArgs += @('--expect', 'discipline') }
+if (-not $NoCodex -and $Enable -contains 'codex-review') { $readyArgs += @('--expect', 'codex-review') }
+& $python.Source (Join-Path $TeamDir 'scripts\doctor.py') @readyArgs
+if ($LASTEXITCODE -ne 0) { Warn "Статический отчёт не получен; установка не доказывает готовность клиента." }
+
+Say "Ручные шаги"
 @"
 [ ] Проставь версии под свою конфигурацию в core/skills/1c-dev/references/conventions-template.md (общие правила — в core/AGENTS.md).
-[ ] Git-идентичность площадки и токен push — см. docs/git.md.
 [ ] Перезапусти свой агент в $WorkDir. В Claude подтверди профиль MCP; в Codex проверь правила, а MCP подключай отдельно.
-[ ] Второе мнение (ревью другой моделью): python scripts/second_opinion.py status — покажет, что настроено и как получить недостающее (docs/WORKFLOW_GUARDS.md).
-[ ] Self-test: спроси onec-code (find_object) — ответ по коду из $SrcDir (или из центра, если подключён).
+[ ] Проверь find_object по локальным исходникам. Сетевой MCP проверяй только после согласия.
 "@ | Write-Host
+
+if ((-not $NoCodex -and $Enable -contains 'codex-review') -or (-not $NoCopilot -and $Enable -contains 'copilot')) {
+  Ok "Выбранное второе мнение: python scripts/second_opinion.py status"
+}

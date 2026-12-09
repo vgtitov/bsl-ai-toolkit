@@ -2,15 +2,17 @@
 # Bootstrap окружения Claude Code для разработки 1С. Идемпотентный. Org-agnostic. macOS/Linux.
 # Запуск:  bash onboard/onboard.sh   [--srcdir <путь>]
 # Необязательно: --enable <central|data|ops|java-use|java-install|bsl-install|codex-review|copilot|ponytail|discipline|edt|git-hooks>
+# --agent claude|codex — отчёт о выбранном клиенте; по умолчанию оба.
 # Неинтерактивный запуск не спрашивает; --non-interactive также выключает меню в терминале.
 # --probe-central разрешает TCP-проверку только при явном --enable central.
 set -euo pipefail
 WORKDIR="$(pwd)"; SRC_DIR="${ONEC_SRC_DIR:-$HOME/erp-src}"; PONYTAIL_MODE=""; WITH_DISCIPLINE=0; WITH_OPENCODE=0
 WITH_PONYTAIL=0; WITH_CODEX=0; WITH_COPILOT=0; WITH_BSL_INSTALL=0; WITH_MENTOR=0; WITH_GIT_HOOKS=0
-NO_PONYTAIL=0; NO_CODEX=0; NO_COPILOT=0; NO_DISCIPLINE=0; MENU=1; NON_INTERACTIVE=0; PROBE=0; SELECTED=(); DECLINED=()
+AGENT=auto; NO_PONYTAIL=0; NO_CODEX=0; NO_COPILOT=0; NO_DISCIPLINE=0; MENU=1; NON_INTERACTIVE=0; PROBE=0; SELECTED=(); DECLINED=()
 while [ $# -gt 0 ]; do case "$1" in
   --srcdir) SRC_DIR="$2"; shift 2;;
   --workdir) WORKDIR="$2"; shift 2;;
+  --agent) AGENT="${2:?--agent: нужен claude|codex|auto}"; shift 2;;
   --enable) SELECTED+=("${2:?--enable: нужна опция}"); MENU=0; shift 2;;
   --decline) DECLINED+=("${2:?--decline: нужна группа}"); MENU=0; shift 2;;
   --non-interactive) NON_INTERACTIVE=1; MENU=0; shift;;
@@ -25,6 +27,7 @@ while [ $# -gt 0 ]; do case "$1" in
   *) echo "неизвестный аргумент: $1"; exit 1;;
 esac; done
 [ "$NO_PONYTAIL" = 1 ] && [ -n "$PONYTAIL_MODE" ] && { echo "--no-ponytail и --ponytail-mode вместе не имеют смысла"; exit 1; }
+case "$AGENT" in auto|claude|codex) ;; *) echo "--agent: нужен claude|codex|auto"; exit 1;; esac
 case "$PONYTAIL_MODE" in ""|off|lite|full|ultra) ;; *) echo "--ponytail-mode: нужен off|lite|full|ultra"; exit 1;; esac
 [ -z "$PONYTAIL_MODE" ] || WITH_PONYTAIL=1
 
@@ -57,35 +60,33 @@ for item in ${DECLINED[@]+"${DECLINED[@]}"}; do PROFILE_ARGS+=(--decline "$item"
 say "Локальные инструменты и дополнительные подключения"
 ONEC_SRC_DIR="$SRC_DIR" "$PYTHON" "$TEAM_DIR/scripts/onboard_integrations.py" "${PROFILE_ARGS[@]}"
 
-say "2/6 Скиллы -> ~/.claude/skills"
-mkdir -p "$SKILLS_DST"
-# generic: доедет всё, что лежит в skills/ (1c-dev, 1c-analyst, 1c-metadata, будущие).
-# Скилл перекладывается ЦЕЛИКОМ (удалённые upstream файлы не остаются), но references/local/
-# — слой ЛОКАЛИЗАЦИИ (docs/SKILL_LOCALIZATION.md) — сохраняется.
-found=0
-for d in "$TEAM_DIR"/core/skills/*/; do
-  [ -d "$d" ] || continue
-  name="$(basename "$d")"
-  dst="$SKILLS_DST/$name"
-  if [ -d "$dst/references/local" ]; then
-    keep="$(mktemp -d)"; cp -R "$dst/references/local" "$keep/"
-    rm -rf "$dst"; cp -R "${d%/}" "$SKILLS_DST/"
-    mkdir -p "$dst/references"; cp -R "$keep/local" "$dst/references/"; rm -rf "$keep"
-  else
-    rm -rf "$dst"; cp -R "${d%/}" "$SKILLS_DST/"
+copy_missing_skills() {
+  local target="$1" d name dst
+  if [ -L "$target" ] || [ -L "$(dirname "$target")" ]; then
+    warn "Связанный каталог навыков не изменён"
+    return 0
   fi
-  ok "скилл $name"; found=1
-done
-[ "$found" = 1 ] || warn "в $TEAM_DIR/core/skills/ нет скиллов"
+  mkdir -p "$target"
+  for d in "$TEAM_DIR"/core/skills/*/; do
+    [ -d "$d" ] || continue
+    name="$(basename "$d")"
+    dst="$target/$name"
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+      cp -R "${d%/}" "$dst"
+      ok "добавлен скилл $name"
+    fi
+  done
+}
 
-if command -v codex >/dev/null 2>&1 && [ ! -e "$WORKDIR/.agents/skills" ]; then
-  mkdir -p "$WORKDIR/.agents/skills"
-  cp -R "$TEAM_DIR/core/skills/." "$WORKDIR/.agents/skills/"
+say "Навыки: установка только отсутствующих, существующее сохраняется"
+copy_missing_skills "$SKILLS_DST"
+if command -v codex >/dev/null 2>&1; then
+  copy_missing_skills "$WORKDIR/.agents/skills"
 fi
 
 say "Каталог исходников 1С: $SRC_DIR"
 mkdir -p "$SRC_DIR"
-warn "Склонируй СВОИ репозитории конфигураций/расширений в $SRC_DIR (MCP подхватит их авто)."
+ok "Выгрузки для локального поиска можно положить сюда, когда они понадобятся."
 
 say "4/6 Деплой MCP чтения кода"
 if [ ! -e "$SRC_DIR/onec_mcp.py" ] && [ ! -L "$SRC_DIR/onec_mcp.py" ]; then
@@ -150,11 +151,20 @@ if [ "$NON_INTERACTIVE" = 0 ] && { [ -t 0 ] || [ "$WITH_MENTOR" = 1 ]; }; then
   "$PYTHON" "$TEAM_DIR/scripts/mentor.py" onboarding || warn "Не удалось показать вопрос о наставнике"
 fi
 
-say "Готово. Ручные шаги"
+say "Готовность целевого каталога (не запуск клиентов)"
+READINESS_ARGS=(--readiness --workdir "$WORKDIR" --agent "$AGENT")
+[ "$WITH_GIT_HOOKS" = 0 ] || READINESS_ARGS+=(--expect git-hooks)
+[ "$WITH_DISCIPLINE" = 0 ] || READINESS_ARGS+=(--expect discipline)
+[ "$WITH_CODEX" = 0 ] || READINESS_ARGS+=(--expect codex-review)
+"$PYTHON" "$TEAM_DIR/scripts/doctor.py" "${READINESS_ARGS[@]}" || warn "Статический отчёт не получен; установка не доказывает готовность клиента."
+
+say "Ручные шаги"
 cat <<EOF
 [ ] Проставь версии под свою конфигурацию в core/skills/1c-dev/references/conventions-template.md (общие правила — в core/AGENTS.md).
-[ ] Git-идентичность площадки и токен push — см. docs/git.md.
 [ ] Перезапусти свой агент в $WORKDIR. В Claude подтверди профиль MCP; в Codex проверь правила, а MCP подключай отдельно.
-[ ] Второе мнение (ревью другой моделью): python scripts/second_opinion.py status — покажет, что настроено и как получить недостающее (docs/WORKFLOW_GUARDS.md).
-[ ] Self-test: спроси onec-code (find_object) — ответ по коду из $SRC_DIR (или из центра, если подключён).
+[ ] Проверь find_object по локальным исходникам. Сетевой MCP проверяй только после согласия.
 EOF
+
+if [ "$WITH_CODEX" = 1 ] || [ "$WITH_COPILOT" = 1 ]; then
+  ok "Выбранное второе мнение: python scripts/second_opinion.py status"
+fi

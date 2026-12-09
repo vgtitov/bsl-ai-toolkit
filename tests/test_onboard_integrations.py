@@ -169,13 +169,24 @@ def test_shell_bootstrap_from_empty_selection_runs_actual_entrypoint(tmp_path):
     assert b"private.example" not in r.stdout + r.stderr
     text = r.stdout.decode()
     assert "claude: найдено локально" in text and "codex: найдено локально" in text
-    assert "Коды через пробел" not in text and "Готово." in text
+    assert "Коды через пробел" not in text and "Готовность целевого каталога" in text
+    assert "codex MCP: не подключено" in text
+    assert "claude MCP: настроено, запуск не проверен" in text
+    assert "git-hooks: не выбрано" in text
+    assert "Склонируй" not in text and "токен push" not in text
+    assert "second_opinion.py status" not in text
     assert (work / "AGENTS.md").exists() and (work / "CLAUDE.md").exists()
     assert (home / ".claude/skills/1c-dev/SKILL.md").exists()
     assert (work / ".agents/skills/1c-dev/SKILL.md").exists()
     servers = json.loads((work / ".mcp.json").read_text())["mcpServers"]
     assert set(servers) == {"onec-code"}
     assert not (home / ".codex").exists()
+    claude_skill = home / ".claude/skills/1c-dev/SKILL.md"
+    codex_skill = work / ".agents/skills/1c-dev/SKILL.md"
+    claude_skill.write_text("custom Claude skill")
+    codex_skill.write_text("custom Codex skill")
+    import shutil
+    shutil.rmtree(work / ".agents/skills/1c-metadata")
     (work / "AGENTS.md").write_text("local Codex rules")
     (work / "CLAUDE.md").write_text("local Claude rules")
     follow = subprocess.run(r.args, cwd=work, env={"PATH": os.pathsep.join((str(tools), "/bin", "/usr/bin")),
@@ -184,6 +195,9 @@ def test_shell_bootstrap_from_empty_selection_runs_actual_entrypoint(tmp_path):
     assert follow.returncode == 0, follow.stderr.decode()
     assert (work / "AGENTS.md").read_text() == "local Codex rules"
     assert (work / "CLAUDE.md").read_text() == "local Claude rules"
+    assert claude_skill.read_text() == "custom Claude skill"
+    assert codex_skill.read_text() == "custom Codex skill"
+    assert (work / ".agents/skills/1c-metadata/SKILL.md").exists()
 
 
 def test_explicit_central_does_not_replace_custom_local_config(tmp_path):

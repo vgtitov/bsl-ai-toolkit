@@ -123,6 +123,19 @@ def copilot_cmd() -> str:
 
 
 EXIT_LIMIT = 75      # copilot_adapter.py: дневной лимит Copilot, ответом это не считается
+_COPILOT_ERROR = {
+    76: "выбранная модель недоступна в меню Copilot; проверьте AI_TOOLKIT_COPILOT_MODEL",
+    77: "вход не подтверждён; войдите через scripts/copilot_setup.py --login",
+    78: "некорректный AI_TOOLKIT_COPILOT_MODEL",
+}
+_COPILOT_MODE_NOTICE = re.compile(rb"(?m)^TOOLKIT_COPILOT_MODE:(think-deeper|quick)\r?$")
+
+
+def _copilot_failure(detail: str) -> None:
+    global COPILOT_LAST_WHY
+    COPILOT_LAST_WHY = detail
+    print(f"⚠ Copilot: {detail}", file=sys.stderr, flush=True)
+
 COPILOT_LAST_WHY = ""
 # Общий признак лимита (как в operkontur-work-bundle, copilot_delegate); список дублирует copilot_adapter.LIMIT_PHRASES
 LIMIT_PHRASES = ("daily chat limit", "reached your limit", "try again later", "upgrade to keep going", "used your daily",
@@ -174,11 +187,11 @@ def copilot(prompt: str, files=()) -> str | None:
         grp = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
         proc = subprocess.Popen(cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=utf8_env(), **grp)       # байты: кодировку задаём сами
-    except OSError as e:
-        print(f"⚠ Copilot: {e}", flush=True)
+    except OSError:
+        _copilot_failure("не удалось запустить адаптер")
         return None
     try:
-        out, _ = proc.communicate(prompt.encode("utf-8"), timeout=900)
+        out, err = proc.communicate(prompt.encode("utf-8"), timeout=900)
     except subprocess.TimeoutExpired:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
@@ -194,7 +207,7 @@ def copilot(prompt: str, files=()) -> str | None:
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe:
                     pipe.close()
-        print("⚠ Copilot: таймаут", flush=True)
+        _copilot_failure("таймаут адаптера")
         return None
     if proc.returncode == EXIT_LIMIT:
         set_pause("copilot")
@@ -207,7 +220,16 @@ def copilot(prompt: str, files=()) -> str | None:
         COPILOT_LAST_WHY = "лимит Copilot (дневной), пауза записана"
         print("⚠ Copilot: ответ оказался сообщением о лимите, следующее звено.", flush=True)
         return None
-    return text if proc.returncode == 0 and text.strip() else None
+    if proc.returncode != 0:
+        _copilot_failure(_COPILOT_ERROR.get(proc.returncode, f"адаптер завершился с кодом {proc.returncode}"))
+        return None
+    if not text.strip():
+        _copilot_failure("адаптер не вернул ответ")
+        return None
+    mode = _COPILOT_MODE_NOTICE.search(err or b"")
+    if mode:
+        print(f"Copilot: GPT недоступен, выбран режим {mode[1].decode('ascii')}.", file=sys.stderr, flush=True)
+    return text
 
 
 def notrain(prompt: str, files=()) -> str | None:
@@ -399,7 +421,7 @@ def probe_copilot() -> tuple[bool, str]:
     """Живая проба: короткий вопрос на кириллице. Проверяет и вход, и кодировку (в ответе должно быть слово)."""
     ans = copilot("Повтори одним словом, строчными буквами, без других слов: проверка")
     if ans is None:
-        return False, "Copilot не ответил (вход, сеть, селекторы страницы)"
+        return False, COPILOT_LAST_WHY or "Copilot не ответил (вход, сеть, селекторы страницы)"
     if "проверка" not in ans.casefold():
         return False, f"ответ не похож на ожидаемый, возможна проблема кодировки: {ans.strip()[:80]!r}"
     return True, "ответил, кириллица доходит"
@@ -409,15 +431,16 @@ def status(probe: bool = False) -> int:
     print("Codex CLI:", "есть" if find_codex() else "нет (scripts/codex_setup.py; Codex есть, но не виден: задайте CODEX_BIN)")
     cmd = copilot_cmd()
     print("M365 Copilot (по умолчанию) или иной ассистент:",
-          ("настроен" + (" (своя команда)" if os.environ.get("AI_TOOLKIT_COPILOT_CMD") else " (встроенный адаптер, вход выполнен)")) if cmd
+          ("настроен" + (" (своя команда)" if os.environ.get("AI_TOOLKIT_COPILOT_CMD") else " (встроенный адаптер, профиль найден; вход не проверен)")) if cmd
           else f"не настроен: {copilot_why_not()}")
+    ok = True
     if probe:
         ok, msg = probe_copilot() if cmd else (False, "пробу нечем делать")
         print(f"Проба Copilot: {'ok' if ok else 'НЕ ПРОЙДЕНА'}, {msg}")
     print("Модель без обучения:", "включена" if os.environ.get("OPENROUTER_API_KEY")
           and os.environ.get("AI_TOOLKIT_NOTRAIN") == "1" else "выключена (OPENROUTER_API_KEY + AI_TOOLKIT_NOTRAIN=1)")
     print(hints())
-    return 0
+    return 0 if ok else 1
 
 
 def _report(kind: str, who: str, body: str) -> Path:

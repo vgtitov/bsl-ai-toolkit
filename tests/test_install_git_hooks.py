@@ -6,6 +6,7 @@
 
 Запуск:  python -m pytest -q tests/test_install_git_hooks.py
 """
+import hashlib
 import importlib
 import subprocess
 import sys
@@ -34,9 +35,18 @@ def test_our_hook_not_treated_as_stock_lfs():
     assert m.is_stock_lfs_hook("pre-push", ours) is False
 
 
-def test_stock_lfs_hook_recognised():
-    """Штатный хук от git lfs install заменяем: наш сам вызывает git lfs pre-push."""
-    assert _mod().is_stock_lfs_hook("pre-push", STOCK_LFS_HOOK) is True
+def test_only_exact_known_lfs_fingerprint_is_recognised(monkeypatch):
+    """Use a synthetic digest fixture; the real allowlist is from Git LFS source."""
+    m = _mod()
+    upstream = "0cec8476701cd9644b35273cacf2739593159d623499cec50e4c80cf0f454351"
+    assert upstream in m._STOCK_LFS_SHA256
+    assert not m.is_stock_lfs_hook("pre-push", STOCK_LFS_HOOK)
+    digest = hashlib.sha256(STOCK_LFS_HOOK.removesuffix("\n").encode()).hexdigest()
+    monkeypatch.setattr(m, "_STOCK_LFS_SHA256", {digest})
+    assert m.is_stock_lfs_hook("pre-push", STOCK_LFS_HOOK)
+    assert m.is_stock_lfs_hook("pre-push", STOCK_LFS_HOOK.replace("\n", "\r\n"))
+    assert not m.is_stock_lfs_hook("pre-push", STOCK_LFS_HOOK + "./ci/custom.sh\n")
+    assert not m.is_stock_lfs_hook("pre-push", STOCK_LFS_HOOK.encode() + b"\xff")
 
 
 def test_foreign_hook_not_replaced():
@@ -115,3 +125,76 @@ def test_no_external_sh_lookup():
     assert not any(ln.strip().startswith("sh ") or " sh " in ln for ln in code),         "вызов внешнего sh в хуке — он не находится в окружении EDT"
     assert '"$REPO_HOOK" "$@"' in ours, "исполняемый репо-хук должен запускаться напрямую"
     assert '( . "$REPO_HOOK" )' in ours, "нужен фолбэк через подоболочку для неисполняемого файла"
+
+
+def test_custom_lfs_wrapper_never_replaced(tmp_path, monkeypatch):
+    m = _mod()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pre-push").write_bytes((SCRIPTS_DIR / "git-hooks" / "pre-push").read_bytes())
+    dest = tmp_path / "hooks"
+    dest.mkdir()
+    hook = dest / "pre-push"
+    foreign = (b'#!/bin/sh\r\n./ci/keep-sensitive-check.sh || exit 1\r\n'
+               b'git lfs pre-push "$@"\r\n# non-UTF8 \xff\r\n')
+    hook.write_bytes(foreign)
+    monkeypatch.setattr(m, "SRC", source)
+    monkeypatch.setattr(m, "gget", lambda _: str(dest))
+    assert m.main() == 0
+    assert hook.read_bytes() == foreign
+
+
+def test_pre_push_link_is_not_treated_as_managed(tmp_path, monkeypatch):
+    import pytest
+    m = _mod()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pre-push").write_bytes((SCRIPTS_DIR / "git-hooks" / "pre-push").read_bytes())
+    dest = tmp_path / "hooks"
+    dest.mkdir()
+    foreign = tmp_path / "other-hook"
+    foreign.write_bytes(STOCK_LFS_HOOK.encode())
+    hook = dest / "pre-push"
+    try:
+        hook.symlink_to(foreign)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    monkeypatch.setattr(m, "SRC", source)
+    monkeypatch.setattr(m, "gget", lambda _: str(dest))
+    digest = hashlib.sha256(STOCK_LFS_HOOK.removesuffix("\n").encode()).hexdigest()
+    monkeypatch.setattr(m, "_STOCK_LFS_SHA256", {digest})
+    assert m.main() == 0
+    assert hook.is_symlink() and foreign.read_bytes() == STOCK_LFS_HOOK.encode()
+
+
+def _check_gate_link(tmp_path, monkeypatch, capsys, setup_link):
+    import pytest
+    m = _mod()
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = tmp_path / "hooks"
+    dest.mkdir()
+    foreign = tmp_path / "other-gate"
+    foreign.write_bytes(b"keep this external target")
+    gate = dest / "check_metadata_regression.py"
+    try:
+        setup_link(gate, foreign)
+    except OSError:
+        pytest.skip("links unavailable")
+    monkeypatch.setattr(m, "SRC", source)
+    monkeypatch.setattr(m, "gget", lambda _: str(dest))
+    old = gate.lstat()
+    assert m.main() == 0
+    assert foreign.read_bytes() == b"keep this external target"
+    assert gate.lstat().st_ino == old.st_ino
+    result = capsys.readouterr()
+    assert "оставлена без изменений" in result.err and "[готово]" not in result.out
+
+
+def test_gate_symlink_is_not_written(tmp_path, monkeypatch, capsys):
+    _check_gate_link(tmp_path, monkeypatch, capsys, lambda gate, foreign: gate.symlink_to(foreign))
+
+
+def test_gate_hardlink_is_not_written(tmp_path, monkeypatch, capsys):
+    import os
+    _check_gate_link(tmp_path, monkeypatch, capsys, lambda gate, foreign: os.link(foreign, gate))
