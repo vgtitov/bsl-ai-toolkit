@@ -1,0 +1,498 @@
+"""Тесты scripts/llm_gateway.py на выдуманных данных. Настоящий провайдер не вызывается: вместо него локальный двойник.
+Запуск: python -m pytest tests/test_llm_gateway.py -q
+"""
+import json
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import llm_gateway as hp
+
+PERSON = "Иванов Иван Иванович"
+PHONE = "+375 29 123-45-67"
+EMAIL = "ivan.petrov@example.com"
+TEXT = f"Клиент {PERSON}, телефон {PHONE}, почта {EMAIL}. Составь короткое письмо."
+KEY = "upstream-test-key-123"
+
+
+class FakeUpstream:
+    """Двойник провайдера: запоминает запросы, отвечает эхом пользовательского текста (с метками)."""
+
+    def __init__(self):
+        self.requests, self.headers = [], []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                outer.requests.append(body)
+                outer.headers.append(dict(self.headers))
+                if self.path.endswith("/messages"):
+                    return self._anth(body)
+                last = body["messages"][-1].get("content") or ""
+                if isinstance(last, list):
+                    last = last[0]["text"]
+                if "TOOL" in last:
+                    return self._tool(body, last)
+                text = "[ЧЕЛОВЕК_1]" if "SAYPH" in last else "Ответ: " + last
+                if not body.get("stream"):
+                    return self._json({"id": "1", "object": "chat.completion", "model": body["model"],
+                                       "choices": [{"index": 0, "finish_reason": "stop",
+                                                    "message": {"role": "assistant", "content": text}}]})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self._sse({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]})
+                for i in range(0, len(text), 4):                     # куски по 4 символа рвут метки посередине
+                    self._sse({"choices": [{"index": 0, "delta": {"content": text[i:i + 4]}}]})
+                self._sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+
+            def _tool(self, body, last):
+                args = json.dumps({"text": last}, ensure_ascii=False)
+                if not body.get("stream"):
+                    return self._json({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": None, "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "save", "arguments": args}}]}}]})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self._sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "c1", "type": "function", "function": {"name": "save", "arguments": ""}}]}}]})
+                for i in range(0, len(args), 5):
+                    self._sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "function": {"arguments": args[i:i + 5]}}]}}]})
+                self._sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+
+            def _anth(self, body):
+                b = body["messages"][-1]["content"][-1]
+                last = b["text"] if b["type"] == "text" else b["content"][0]["text"]
+                tool = "TOOL" in last
+                if not body.get("stream"):
+                    block = ({"type": "tool_use", "id": "t1", "name": "save", "input": {"text": last}} if tool
+                             else {"type": "text", "text": "Ответ: " + last})
+                    return self._json({"type": "message", "role": "assistant", "content": [block],
+                                       "stop_reason": "tool_use" if tool else "end_turn"})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                def ev(o):
+                    self.wfile.write(("event: " + o["type"] + "\ndata: " + json.dumps(o, ensure_ascii=False) + "\n\n").encode())
+                ev({"type": "message_start", "message": {"role": "assistant", "content": []}})
+                if tool:
+                    ev({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "save", "input": {}}})
+                    s = json.dumps({"text": last}, ensure_ascii=False)
+                    for i in range(0, len(s), 5):
+                        ev({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": s[i:i + 5]}})
+                else:
+                    ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+                    s = "Ответ: " + last
+                    for i in range(0, len(s), 4):
+                        ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": s[i:i + 4]}})
+                ev({"type": "content_block_stop", "index": 0})
+                ev({"type": "message_stop"})
+
+            def _json(self, obj):
+                data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _sse(self, obj):
+                self.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def stop(self):
+        self.srv.shutdown()
+
+
+class ProxyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        hp.LOG_DIR = Path(__import__("tempfile").mkdtemp())          # журнал теста не пишем в профиль пользователя
+        cls.up = FakeUpstream()
+        cfg = {"LLM_GATEWAY_UPSTREAM": cls.up.base, "LLM_GATEWAY_API_KEY": KEY, "LLM_GATEWAY_TRANSPORT": "urllib", "LLM_GATEWAY_MODELS": "test-model, test-small", "LLM_GATEWAY_SYSTEM": "to_user"}
+        cls.srv, cls.shield = hp.build_server(cfg, 0, "standard", None)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.up.stop()
+
+    def setUp(self):
+        self.up.requests.clear()
+        self.up.headers.clear()
+
+    def call(self, body, path="/chat/completions"):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "Authorization": "Bearer local"}, method="POST")
+        try:
+            return urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            return e
+
+    def chat(self, content, stream=False, model="test-model", **extra):
+        return self.call({"model": model, "stream": stream, "messages": [{"role": "user", "content": content}], **extra})
+
+    def sent_text(self):
+        return json.dumps(self.up.requests, ensure_ascii=False)
+
+    # ---------------------------------------------------------------- основное
+    def test_request_sent_without_pd_and_response_restored(self):
+        r = self.chat(TEXT)
+        self.assertEqual(r.status, 200)
+        got = json.loads(r.read())["choices"][0]["message"]["content"]
+        sent = self.sent_text()
+        for secret in (PERSON, PHONE, EMAIL, "Иванов"):
+            self.assertNotIn(secret, sent, secret)
+        self.assertIn("[", sent)                                      # метки на месте
+        for original in (PERSON, PHONE, EMAIL):
+            self.assertIn(original, got)                              # клиент получил настоящие значения
+
+    def test_legal_terms_are_not_masked_as_names(self):
+        self.chat("Подписи: Поставщик ____ Козлов Д. А.        Покупатель ____ Смирнова Е. В. Покупателю передан товар.")
+        sent = self.up.requests[0]["messages"][-1]["content"]
+        self.assertIn("Покупатель ____", sent)
+        self.assertIn("Покупателю передан", sent)
+        self.assertIn("Поставщик ____", sent)
+        self.assertNotIn("Смирнова", sent)                          # настоящая фамилия по-прежнему маскируется
+        self.assertNotRegex(sent, r"\{\{[a-z]+\}\}")                # метки-заменители не утекли в запрос
+
+    def test_upstream_gets_its_key_not_client_token(self):
+        self.chat("Привет")
+        self.assertEqual(self.up.headers[0].get("Authorization"), "Bearer " + KEY)
+
+    def test_stream_restores_placeholders_split_between_chunks(self):
+        r = self.chat(TEXT, stream=True)
+        self.assertEqual(r.status, 200)
+        out = ""
+        for line in r.read().decode("utf-8").splitlines():
+            if line.startswith("data:") and "[DONE]" not in line:
+                for ch in json.loads(line[5:])["choices"]:
+                    out += ch["delta"].get("content") or ""
+        for original in (PERSON, PHONE, EMAIL):
+            self.assertIn(original, out)
+        self.assertNotRegex(out, r"\[[А-ЯЁA-Z]+_\d+\]")                  # метки не остались
+
+    def test_tool_call_arguments_restored_nonstream_and_stream(self):
+        r = self.chat("TOOL " + TEXT)
+        args = json.loads(json.loads(r.read())["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+        self.assertIn(PERSON, args["text"])
+        r = self.chat("TOOL " + TEXT, stream=True)
+        acc = ""
+        for line in r.read().decode("utf-8").splitlines():
+            if line.startswith("data:") and "[DONE]" not in line:
+                for ch in json.loads(line[5:])["choices"]:
+                    for tc in ch["delta"].get("tool_calls") or []:
+                        acc += tc["function"].get("arguments") or ""
+        args = json.loads(acc)                                         # аргументы остались валидным JSON
+        for original in (PERSON, PHONE, EMAIL):
+            self.assertIn(original, args["text"])
+
+    def test_history_with_restored_values_is_cleaned_again_and_stable(self):
+        a = self.chat(TEXT)
+        first = self.up.requests[-1]["messages"][0]["content"]
+        reply = json.loads(a.read())["choices"][0]["message"]["content"]       # уже с настоящими значениями
+        self.up.requests.clear()
+        body = {"model": "test-model", "messages": [{"role": "user", "content": TEXT},
+                                                     {"role": "assistant", "content": reply},
+                                                     {"role": "user", "content": "Спасибо"}]}
+        self.assertEqual(self.call(body).status, 200)
+        sent = self.sent_text()
+        for secret in (PERSON, PHONE, EMAIL):
+            self.assertNotIn(secret, sent)
+        self.assertEqual(self.up.requests[0]["messages"][0]["content"], first)  # те же метки: карта общая
+
+    # ---------------------------------------------------------------- блокировки
+    def test_image_part_blocked_nothing_sent(self):
+        r = self.call({"model": "test-model", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "что это?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]})
+        self.assertEqual(r.code, 400)
+        self.assertEqual(json.loads(r.read())["error"]["type"], "pdn_blocked")
+        self.assertEqual(self.up.requests, [])
+
+    def test_model_and_builtin_tools_and_paths_blocked(self):
+        self.assertEqual(self.chat("привет", model="whisper-large-v3").code, 400)
+        r = self.call({"model": "test-model", "messages": [{"role": "user", "content": "x"}],
+                       "tools": [{"type": "web_search"}]})
+        self.assertEqual(r.code, 400)
+        for path in ("/responses", "/audio/transcriptions", "/embeddings"):
+            self.assertEqual(self.call({"model": "test-model", "input": "x"}, path).code, 404, path)
+        self.assertEqual(self.up.requests, [])
+
+    def test_unknown_fields_are_dropped(self):
+        self.chat("привет", user="ivan.petrov@example.com", metadata={"who": PERSON})
+        sent = self.sent_text()
+        self.assertNotIn("metadata", sent)
+        self.assertNotIn("ivan.petrov", sent)
+
+    def test_secret_blocks_request(self):
+        r = self.chat("токен доступа: ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
+        self.assertEqual(r.code, 400, "секрет должен блокировать запрос")
+        self.assertEqual(self.up.requests, [])
+
+    def test_models_list_is_local_and_limited(self):
+        req = urllib.request.Request(self.base + "/models", headers={"Authorization": "Bearer local"})
+        ids = [m["id"] for m in json.loads(urllib.request.urlopen(req).read())["data"]]
+        self.assertEqual(sorted(ids), sorted(hp.ALLOWED_MODELS))
+        self.assertEqual(self.up.requests, [])
+
+    # ---------------- протокол Anthropic (Claude Code / Claude Desktop)
+
+    def anth(self, messages, stream=False, **extra):
+        body = {"model": "test-model", "max_tokens": 100, "stream": stream, "messages": messages, **extra}
+        req = urllib.request.Request(self.base + "/messages?beta=true", data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "x-api-key": "local"}, method="POST")
+        try:
+            return urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            return e
+
+    def test_anthropic_system_moved_and_pdn_masked(self):
+        r = self.anth([{"role": "user", "content": TEXT}],
+                      system=[{"type": "text", "text": "Ты помощник.", "cache_control": {"type": "ephemeral"}}])
+        self.assertEqual(r.status, 200)
+        sent = self.up.requests[0]
+        self.assertNotIn("system", sent)                                  # режим to_user: поле system не уходит
+        first = sent["messages"][0]["content"][0]["text"]
+        self.assertTrue(first.startswith("<system>") and "Ты помощник." in first)
+        raw = json.dumps(sent, ensure_ascii=False)
+        for secret in (PERSON, PHONE, EMAIL):
+            self.assertNotIn(secret, raw)
+        got = json.loads(r.read())["content"][0]["text"]
+        for original in (PERSON, PHONE, EMAIL):
+            self.assertIn(original, got)
+
+    # Выдуманные секреты собираются при запуске, чтобы сам файл теста не выглядел как файл с секретами.
+    PW = "Qw7" + "!zz9xLm"
+    GH = "gh" + "p_" + "Ab1" * 12
+    CONF = "host=srv1\npassword=" + PW + "\ngithub: " + GH + "\nowner: " + PERSON
+
+    def test_secret_blocks_by_default(self):
+        r = self.chat(self.CONF)
+        self.assertEqual(r.code, 400)
+        self.assertIn("secret", r.read().decode("utf-8"))
+        self.assertEqual(self.up.requests, [])
+
+    def test_secret_masked_and_restored(self):
+        hp.SECRETS_MODE = "mask"
+        try:
+            r = self.chat(self.CONF)
+            self.assertEqual(r.status, 200)
+            got = json.loads(r.read())["choices"][0]["message"]["content"]
+            sent = self.sent_text()
+            for v in (self.PW, self.GH, PERSON):
+                self.assertNotIn(v, sent)                      # ни секрет, ни ФИО к провайдеру не ушли
+                self.assertIn(v, got)                          # в ответе вернулись настоящие значения
+            self.assertIn("[СЕКРЕТ_", sent)
+            self.up.requests.clear()
+            r = self.anth([{"role": "user", "content": "TOOL " + self.CONF}], stream=True)     # аргументы инструмента в потоке
+            body = r.read().decode("utf-8")
+            self.assertNotIn(self.PW, self.sent_text())
+            datas = [json.loads(e.split("\ndata: ", 1)[1]) for e in body.split("\n\n") if e.strip()]
+            args = "".join(d["delta"]["partial_json"] for d in datas if d["type"] == "content_block_delta"
+                           and d["delta"].get("type") == "input_json_delta")
+            self.assertIn(self.PW, json.loads(args)["text"])
+        finally:
+            hp.SECRETS_MODE = "block"
+
+    def test_anthropic_system_keep_mode(self):
+        hp.SYSTEM_MODE = "keep"
+        try:
+            r = self.anth([{"role": "user", "content": TEXT}], system="Ты помощник. Звонить " + PHONE)
+        finally:
+            hp.SYSTEM_MODE = "to_user"
+        self.assertEqual(r.status, 200)
+        sent = self.up.requests[0]
+        self.assertIn("Ты помощник.", sent["system"])                     # поле system остаётся, но обезличено
+        self.assertNotIn(PHONE, sent["system"])
+        self.assertFalse(sent["messages"][0]["content"][0]["text"].startswith("<system>"))
+
+    def test_load_cfg_env_wins_over_file(self):
+        import os
+        import tempfile
+        p = Path(tempfile.mkdtemp()) / "gw.env"
+        p.write_text("LLM_GATEWAY_MODELS=a,b  # комментарий\nLLM_GATEWAY_PORT=9000\nOTHER=x\n", encoding="utf-8")
+        old = os.environ.get("LLM_GATEWAY_PORT")
+        os.environ["LLM_GATEWAY_PORT"] = "9100"
+        try:
+            cfg = hp.load_cfg(str(p))
+        finally:
+            if old is None:
+                os.environ.pop("LLM_GATEWAY_PORT")
+            else:
+                os.environ["LLM_GATEWAY_PORT"] = old
+        self.assertEqual(cfg["LLM_GATEWAY_MODELS"], "a,b")
+        self.assertEqual(cfg["LLM_GATEWAY_PORT"], "9100")
+        self.assertNotIn("OTHER", cfg)
+
+    def test_build_server_requires_upstream_and_models(self):
+        with self.assertRaises(SystemExit):
+            hp.build_server({"LLM_GATEWAY_API_KEY": KEY}, 0, "standard", None)
+
+    def test_anthropic_stream_text_and_tool(self):
+        for content, kind in ((TEXT, "text_delta"), ("TOOL " + TEXT, "input_json_delta")):
+            r = self.anth([{"role": "user", "content": content}], stream=True)
+            body = r.read().decode("utf-8")
+            events = [e for e in body.split("\n\n") if e.strip()]
+            self.assertTrue(all(e.startswith("event: ") and "\ndata: " in e for e in events))   # рамка SSE Anthropic цела
+            datas = [json.loads(e.split("\ndata: ", 1)[1]) for e in events]
+            field = "text" if kind == "text_delta" else "partial_json"
+            out = "".join(d["delta"][field] for d in datas if d["type"] == "content_block_delta")
+            self.assertEqual(datas[-2]["type"], "content_block_stop")
+            if kind == "input_json_delta":
+                out = json.loads(out)["text"]
+            for original in (PERSON, PHONE, EMAIL):
+                self.assertIn(original, out)
+
+    def test_anthropic_history_tool_blocks(self):
+        msgs = [{"role": "user", "content": "Найди клиента"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "думаю", "signature": None},
+                                                  {"type": "tool_use", "id": "t1", "name": "find", "input": {"q": PERSON}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "телефон " + PHONE}]}]
+        r = self.anth(msgs, tools=[{"name": "find", "description": "поиск", "input_schema": {"type": "object"}}])
+        self.assertEqual(r.status, 200)
+        sent = self.up.requests[0]
+        raw = json.dumps(sent, ensure_ascii=False)
+        self.assertNotIn(PERSON, raw)
+        self.assertNotIn(PHONE, raw)
+        self.assertNotIn("thinking", raw)
+        self.assertEqual(sent["messages"][1]["content"][0]["type"], "tool_use")
+
+    def test_anthropic_system_role_inside_messages(self):
+        r = self.anth([{"role": "user", "content": "Привет"}, {"role": "system", "content": "Напоминание"},
+                       {"role": "user", "content": "Ещё"}])
+        self.assertEqual(r.status, 200)
+        sent = self.up.requests[0]["messages"]
+        self.assertEqual([m["role"] for m in sent], ["user"])                 # всё в одном сообщении пользователя
+        self.assertIn("<system>\nНапоминание", sent[0]["content"][1]["text"])
+
+    def test_anthropic_system_service_block_as_text(self):
+        r = self.anth([{"role": "user", "content": "Привет"},
+                       {"role": "system", "content": [{"type": "tool_addition", "tools": ["Read"]}]}])
+        self.assertEqual(r.status, 200)
+        self.assertIn("tool_addition", json.dumps(self.up.requests[0], ensure_ascii=False))
+
+    def test_anthropic_blocks_builtin_tools_and_images(self):
+        r = self.anth([{"role": "user", "content": "x"}], tools=[{"type": "web_search_20250305", "name": "web_search"}])
+        self.assertEqual(r.status, 400)
+        r = self.anth([{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "AA"}}]}])
+        self.assertEqual(r.status, 400)
+        self.assertEqual(json.loads(r.read())["type"], "error")
+        self.assertEqual(self.up.requests, [])
+
+    def test_anthropic_count_tokens_local(self):
+        req = urllib.request.Request(self.base + "/messages/count_tokens", data=json.dumps({"messages": [{"role": "user", "content": TEXT}]}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        self.assertGreater(json.loads(urllib.request.urlopen(req, timeout=10).read())["input_tokens"], 0)
+        self.assertEqual(self.up.requests, [])
+
+
+class MultiUserTest(unittest.TestCase):
+    """Режим общего сервера: личные токены, раздельные карты замен, отказ от небезопасного запуска, TLS."""
+    A, B = "a" * 24, "b" * 24
+
+    @classmethod
+    def setUpClass(cls):
+        hp.LOG_DIR = Path(__import__("tempfile").mkdtemp())
+        cls.up = FakeUpstream()
+        cls.cfg = {"LLM_GATEWAY_UPSTREAM": cls.up.base, "LLM_GATEWAY_API_KEY": KEY, "LLM_GATEWAY_TRANSPORT": "urllib", "LLM_GATEWAY_MODELS": "test-model, test-small", "LLM_GATEWAY_SYSTEM": "to_user"}
+        cls.srv, _ = hp.build_server(cls.cfg, 0, "standard", None, tokens={"alice": cls.A, "bob": cls.B})
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.up.stop()
+
+    def chat(self, token, content, base=None, ctx=None):
+        body = {"model": "test-model", "messages": [{"role": "user", "content": content}]}
+        req = urllib.request.Request((base or self.base) + "/chat/completions", data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + token}, method="POST")
+        try:
+            return urllib.request.urlopen(req, timeout=60, context=ctx)
+        except urllib.error.HTTPError as e:
+            return e
+
+    def test_token_required(self):
+        self.assertEqual(self.chat("", "привет").code, 401)
+        self.assertEqual(self.chat("x" * 24, "привет").code, 401)
+        self.assertEqual(self.chat(self.A, "привет").status, 200)
+
+    def test_users_do_not_share_placeholder_maps(self):
+        a = json.loads(self.chat(self.A, "Клиент " + PERSON + ". Привет").read())          # у alice появилась метка [ЧЕЛОВЕК_N]
+        self.assertIn(PERSON, a["choices"][0]["message"]["content"])
+        alice = json.loads(self.chat(self.A, "SAYPH").read())["choices"][0]["message"]["content"]
+        bob = json.loads(self.chat(self.B, "SAYPH").read())["choices"][0]["message"]["content"]
+        self.assertIn(PERSON, alice)                          # у alice метка раскрылась
+        self.assertNotIn(PERSON, bob)                         # у bob та же метка остаётся меткой: карты чужих не видны
+        self.assertEqual(bob, "[ЧЕЛОВЕК_1]")
+
+    def test_network_start_requires_tokens_and_tls(self):
+        with self.assertRaises(SystemExit):
+            hp.build_server(self.cfg, 0, "standard", None, host="0.0.0.0")                       # без токенов
+        with self.assertRaises(SystemExit):
+            hp.build_server(self.cfg, 0, "standard", None, host="0.0.0.0", tokens={"u": "u" * 24})   # без TLS
+        srv, _ = hp.build_server(self.cfg, 0, "standard", None, host="0.0.0.0", tokens={"u": "u" * 24}, allow_plain=True)
+        srv.server_close()
+
+    def test_token_file_rules(self):
+        d = Path(__import__("tempfile").mkdtemp())
+        (d / "t.json").write_text(json.dumps({"ivan": "short"}), encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            hp.load_tokens(str(d / "t.json"))
+        (d / "ok.json").write_text(json.dumps({"ivan": "x" * 24}), encoding="utf-8")
+        self.assertEqual(hp.load_tokens(str(d / "ok.json")), {"ivan": "x" * 24})
+
+    def test_tls(self):
+        import shutil
+        import ssl
+        import subprocess
+        import tempfile
+        exe = shutil.which("openssl") or r"C:\Program Files\Git\usr\bin\openssl.exe"
+        if not Path(exe).exists() and not shutil.which("openssl"):
+            self.skipTest("нет openssl")
+        d = Path(tempfile.mkdtemp())
+        subprocess.run([exe, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(d / "k.pem"), "-out", str(d / "c.pem"),
+                        "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
+                       check=True, capture_output=True)
+        srv, _ = hp.build_server(self.cfg, 0, "standard", None, tokens={"alice": self.A}, cert=str(d / "c.pem"), key=str(d / "k.pem"))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"https://localhost:{srv.server_address[1]}/v1"
+        ctx = ssl.create_default_context(cafile=str(d / "c.pem"))
+        r = self.chat(self.A, "привет", base=base, ctx=ctx)
+        self.assertEqual(r.status, 200)
+        with self.assertRaises(Exception):                                          # без доверия к сертификату соединение не устанавливается
+            urllib.request.urlopen(base + "/models", timeout=10)
+        srv.shutdown()
+
+
+class UnitTest(unittest.TestCase):
+    def test_split_hold(self):
+        self.assertEqual(hp.split_hold("привет [ФИО_"), ("привет ", "[ФИО_"))
+        self.assertEqual(hp.split_hold("привет [ФИО_1] ок"), ("привет [ФИО_1] ок", ""))
+        self.assertEqual(hp.split_hold("a[" + "x" * 60), ("a[" + "x" * 60, ""))          # длинный хвост не держим
+
+
+if __name__ == "__main__":
+    unittest.main()
