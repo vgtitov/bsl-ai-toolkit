@@ -1,0 +1,808 @@
+#!/usr/bin/env python3
+"""Шлюз агента к внешней модели с обезличиванием ПДн (OpenCode, Claude Code и другие).
+
+Схема: агент шлёт запрос на http://127.0.0.1:<порт>/v1 -> шлюз обезличивает все тексты запроса (depersonalize.py)
+-> отправляет провайдеру -> в ответе (в том числе в потоке и в аргументах вызова функций) возвращает настоящие
+значения вместо меток. Ключ провайдера держит только шлюз, агент его не видит.
+
+Протоколы: OpenAI-совместимый /v1/chat/completions и Anthropic /v1/messages (+ локальные /v1/models и
+/v1/messages/count_tokens, в провайдер не уходят). Провайдер должен поддерживать протокол, которым говорит агент.
+Закрывается при сбое: если фильтр нашёл секрет/утечку, запрос НЕ уходит, агент получает понятную ошибку.
+Только текст: картинки, звук, файлы и встроенные инструменты провайдера (поиск, выполнение кода) блокируются.
+Разрешены только модели из LLM_GATEWAY_MODELS.
+
+Запуск:  python llm_gateway.py [--env-file .env] [--port 8787] [--level standard] [--dict словарь.json]
+Настройки (переменные окружения; недостающие берутся из файла --env-file):
+  LLM_GATEWAY_UPSTREAM   адрес API провайдера с /v1, например https://provider.example/v1 (обязательно)
+  LLM_GATEWAY_API_KEY    ключ провайдера (обязательно; только в окружении или .env, не в репозитории)
+  LLM_GATEWAY_MODELS     разрешённые модели через запятую (обязательно)
+  LLM_GATEWAY_SYSTEM     keep (по умолчанию) | to_user: для провайдера, который отвергает поле system в /v1/messages,
+                         системный текст уходит первым блоком сообщения пользователя в обёртке <system>
+  LLM_GATEWAY_PORT, LLM_GATEWAY_TOKEN (необязательный общий токен клиента), LLM_GATEWAY_DICT,
+  LLM_GATEWAY_TRANSPORT  auto|urllib|curl (auto: при ошибке сертификата в Python переходит на curl).
+  LLM_GATEWAY_SECRETS    block (по умолчанию) | mask: секрет в метку [СЕКРЕТ_N], значение остаётся в шлюзе и возвращается в ответе
+Журнал: ~/.llm_gateway/gateway.log (только метаданные: модель, размеры, счётчики по видам ПДн, причины блокировок).
+Не защищает от целенаправленной кражи: цель - случайные утечки и ошибки агента. Описание: docs/LLM_GATEWAY.md.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import depersonalize as dp
+
+ALLOWED_MODELS: tuple = ()         # из LLM_GATEWAY_MODELS (build_server)
+SYSTEM_MODE = "keep"               # из LLM_GATEWAY_SYSTEM (build_server)
+SECRETS_MODE = "block"             # из LLM_GATEWAY_SECRETS (build_server): block | mask
+ALLOWED_FIELDS = ("model", "messages", "stream", "stream_options", "temperature", "top_p", "max_tokens",
+                  "max_completion_tokens", "tools", "tool_choice", "parallel_tool_calls", "stop", "seed",
+                  "presence_penalty", "frequency_penalty", "reasoning_effort", "response_format", "n")
+MAX_BODY = 16 * 1024 * 1024
+HOLD_MAX = 40                      # длиннее самой длинной метки [КЛАСС_N]: дальше "[" считаем обычным текстом
+LOG_DIR = Path.home() / ".llm_gateway"
+DUMP_SENT = None                   # путь файла: копия каждого запроса, ушедшего провайдеру (--dump-sent), для аудита
+
+
+class Blocked(Exception):
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(reason)
+        self.reason, self.detail = reason, detail
+
+
+# ------------------------------------------------------------------ настройки
+
+def load_cfg(env_file: str | None = None) -> dict:
+    """Переменные LLM_GATEWAY_*: из окружения, недостающие из файла env_file (строки КЛЮЧ=значение)."""
+    cfg = {k: v for k, v in os.environ.items() if k.startswith("LLM_GATEWAY_")}
+    if env_file:
+        for line in Path(env_file).read_text(encoding="utf-8-sig").splitlines():
+            m = re.match(r"\s*(LLM_GATEWAY_[A-Z_]+)\s*=\s*(.*)$", line)
+            if m and m.group(1) not in cfg:
+                cfg[m.group(1)] = re.split(r"\s+#", m.group(2))[0].strip().strip('"').strip("'")
+    return cfg
+
+
+# ------------------------------------------------------------------ фильтр
+
+# Служебные слова договоров: эвристика фильтра принимает их за фамилии (особенно рядом с инициалами в строке подписей).
+# Прячем под нейтральные метки до фильтра и возвращаем после. Свои слова (товары, должности): --safe-words файл (слово в строке).
+MASK_NOTE = ("Важно: в данных встречаются метки вида [ЧЕЛОВЕК_1], [ОРГ_2] — это обезличенные имена и названия. "
+             "Это не ошибка. Не придумывай и не подставляй настоящие имена: в ответе пиши метки дословно, "
+             "как они стоят в данных (например, «[ОРГ_3] — 69 320»). Разные метки — разные лица.")
+
+SAFE_DEFAULT = ("Покупатель", "Поставщик", "Заказчик", "Исполнитель", "Подрядчик", "Арендатор", "Арендодатель", "Продавец",
+                "Лизингополучатель", "Лизингодатель", "Субподрядчик", "Генподрядчик", "Принципал", "Агент")
+
+
+def _letters(n: int) -> str:
+    s = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(97 + r) + s
+    return s
+
+
+class Shield:
+    def __init__(self, dictionary=None, level: str = "standard", ner: str = "off", safe_words=()):
+        self.dictionary, self.level, self.ner = dictionary, level, ner
+        stems: set = set()
+        for w in (*SAFE_DEFAULT, *safe_words):                  # основа слова ловит падежи: Покупатель -> Покупателю, Продавец -> Продавца
+            w = (w or "").strip()
+            if not w:
+                continue
+            stems.add(w)
+            if w[-1] in "ьй":
+                stems.add(w[:-1])
+            if w.endswith("ец"):
+                stems.add(w[:-2] + "ц")
+        words = sorted(stems, key=len, reverse=True)
+        self.safe_rx = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in words) + r")\w*", re.UNICODE) if words else None
+        self.session = dp.Session()
+        self.secrets: dict = {}            # [СЕКРЕТ_N] -> значение; только в памяти шлюза
+        self.lock = threading.Lock()
+        self.cache: dict = {}
+        self.counts: dict = {}
+        self.warnings: set = set()
+
+    def _protect(self, text: str):
+        if not self.safe_rx:
+            return text, {}
+        table: dict = {}
+
+        def sub(m):
+            orig = m.group(0)
+            for s, o in table.items():
+                if o == orig:
+                    return s
+            s = "{{" + _letters(len(table)) + "}}"
+            table[s] = orig
+            return s
+        return self.safe_rx.sub(sub, text), table
+
+    def _mask_secrets(self, text: str) -> str:
+        """Секреты в метки [СЕКРЕТ_N] (значение остаётся в карте шлюза, в ответе возвращается). Места берёт из find_secrets
+        фильтра; секрет, место которого не определено (например тело приватного ключа), остаётся и блокирует запрос."""
+        for _ in range(10):                                    # details фильтра ограничены 20 находками: повторяем до чистого
+            det: list = []
+            if not dp.find_secrets(text, "text", details=det):
+                break
+            starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
+            spans = [(starts[d["line"] - 1] + d["col"] - 1, d["len"]) for d in det if d.get("len") and d["line"] <= len(starts)]
+            for name, rx in dp._TOKEN_RXS:
+                if name != "приватный ключ":
+                    spans += [(m.start(), m.end() - m.start()) for v in (text, dp._lat(text)) for m in rx.finditer(v)]
+            spans = sorted({(s, n) for s, n in spans if n > 0 and s + n <= len(text)}, reverse=True)
+            if not spans:
+                break
+            done_to = len(text) + 1
+            for s, n in spans:                                  # с конца, перекрытия пропускаем
+                if s + n > done_to:
+                    continue
+                val = text[s:s + n]
+                label = next((k for k, v in self.secrets.items() if v == val), None)
+                if label is None:
+                    label = f"[СЕКРЕТ_{len(self.secrets) + 1}]"
+                    self.secrets[label] = val
+                text = text[:s] + label + text[s + n:]
+                done_to = s
+                self.counts["СЕКРЕТ"] = self.counts.get("СЕКРЕТ", 0) + 1
+        return text
+
+    def clean(self, text: str) -> str:
+        if not text or not text.strip():
+            return text
+        h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        hit = self.cache.get(h)
+        if hit is not None:
+            return hit
+        if SECRETS_MODE == "mask":
+            with self.lock:
+                text = self._mask_secrets(text)
+        protected, table = self._protect(text)
+        with self.lock:
+            res = dp.depersonalize(protected, level=self.level, kind="text", data_class="documents",
+                                   dictionary=self.dictionary, session=self.session, ner=self.ner, timeout=60)
+        if res.ok and table:
+            res.clean = re.sub(r"\{\{[a-z]+\}\}", lambda m: table.get(m.group(0), m.group(0)), res.clean)
+        if not res.ok:
+            raise Blocked(res.reason or "blocked", ", ".join(str(x) for x in (res.leaks or [])[:10]))
+        if res.review:                       # предупреждение фильтра (напр. имена только эвристикой), не блок: в журнал
+            self.warnings.update((res.report or {}).get("warnings") or [])
+        for k, v in ((res.report or {}).get("counts") or {}).items():
+            self.counts[k] = self.counts.get(k, 0) + int(v)
+        self.cache[h] = res.clean
+        return res.clean
+
+    def maps(self):
+        mp = {**self.session.mapping(), **self.secrets}
+        return mp, {k: json.dumps(v, ensure_ascii=False)[1:-1] for k, v in mp.items()}
+
+
+class Shields:
+    """Свой фильтр, карта замен и кэш на каждого пользователя: метки одного человека не видны другому."""
+
+    def __init__(self, dictionary=None, level: str = "standard", ner: str = "off", safe_words=()):
+        self.dictionary, self.level, self.ner, self.safe_words = dictionary, level, ner, tuple(safe_words)
+        self._by, self._mu = {}, threading.Lock()
+
+    def get(self, user: str) -> Shield:
+        with self._mu:
+            if user not in self._by:
+                self._by[user] = Shield(self.dictionary, self.level, self.ner, self.safe_words)
+            return self._by[user]
+
+
+class Auth:
+    """tokens: {имя: токен}. Пусто и нет общего токена: локальный режим без проверки (только 127.0.0.1)."""
+
+    def __init__(self, tokens=None, single: str = ""):
+        self.tokens = dict(tokens or {})
+        self.single = single
+
+    def required(self) -> bool:
+        return bool(self.tokens or self.single)
+
+    def check(self, header: str):
+        bearer = header[7:] if header and header.startswith("Bearer ") else ""
+        if self.tokens:
+            for name, tok in self.tokens.items():
+                if bearer and hmac.compare_digest(bearer.encode(), tok.encode()):
+                    return name
+            return None
+        if self.single:
+            return "local" if bearer and hmac.compare_digest(bearer.encode(), self.single.encode()) else None
+        return "local"
+
+
+def transform_request(body: dict, shield: Shield) -> dict:
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        raise Blocked("bad_request", "нет messages")
+    model = body.get("model")
+    if model not in ALLOWED_MODELS:
+        raise Blocked("model_not_allowed", str(model)[:60])
+    out = {k: body[k] for k in ALLOWED_FIELDS if k in body}
+    for t in body.get("tools") or []:
+        if not isinstance(t, dict) or t.get("type") != "function":
+            raise Blocked("builtin_tool_blocked", str((t or {}).get("type") if isinstance(t, dict) else t)[:40])
+    msgs = []
+    for m in body["messages"]:
+        if not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool"):
+            raise Blocked("bad_message")
+        nm: dict = {"role": m["role"]}
+        c = m.get("content")
+        if isinstance(c, str):
+            nm["content"] = shield.clean(c)
+        elif isinstance(c, list):
+            parts = []
+            for p in c:
+                if not isinstance(p, dict) or p.get("type") != "text":
+                    raise Blocked("non_text_part_blocked", str(p.get("type") if isinstance(p, dict) else p)[:40])
+                parts.append({"type": "text", "text": shield.clean(p.get("text") or "")})
+            nm["content"] = parts
+        elif c is None:
+            nm["content"] = None
+        else:
+            raise Blocked("bad_content")
+        if m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                fn = tc.get("function") or {}
+                calls.append({"id": tc.get("id"), "type": "function",
+                              "function": {"name": fn.get("name"), "arguments": shield.clean(fn.get("arguments") or "")}})
+            nm["tool_calls"] = calls
+        if m.get("tool_call_id"):
+            nm["tool_call_id"] = m["tool_call_id"]
+        msgs.append(nm)
+    if any(re.search(r"\[[А-ЯЁA-Z_]+_\d+\]", json.dumps(m, ensure_ascii=False)) for m in msgs):
+        for m in msgs:
+            if m["role"] in ("system", "developer") and isinstance(m.get("content"), str):
+                m["content"] += "\n\n" + MASK_NOTE
+                break
+        else:
+            msgs.insert(0, {"role": "system", "content": MASK_NOTE})
+    out["messages"] = msgs
+    return out
+
+
+# Протокол Anthropic (/v1/messages): нужен Claude Code / Claude Desktop. Некоторые совместимые провайдеры отвергают
+# поле system («System message must be at the beginning»): для них LLM_GATEWAY_SYSTEM=to_user переносит его в начало
+# первого сообщения пользователя. Вставки role=system посреди диалога такие провайдеры тоже не принимают: всегда текстом.
+ANTH_FIELDS = ("model", "max_tokens", "messages", "tool_choice", "stream", "temperature", "top_p", "top_k", "stop_sequences")
+
+
+def _clean_json(v, shield: Shield):
+    s = shield.clean(json.dumps(v, ensure_ascii=False))
+    try:
+        return json.loads(s)
+    except ValueError:
+        raise Blocked("bad_tool_input") from None
+
+
+def _texts(blocks, where: str) -> list:
+    if isinstance(blocks, str):
+        return [blocks]
+    out = []
+    for b in blocks or []:
+        if not isinstance(b, dict) or b.get("type") != "text":
+            raise Blocked("non_text_part_blocked", f"{where}: {b.get('type') if isinstance(b, dict) else b}"[:60])
+        out.append(b.get("text") or "")
+    return out
+
+
+def transform_anthropic(body: dict, shield: Shield) -> dict:
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        raise Blocked("bad_request", "нет messages")
+    if body.get("model") not in ALLOWED_MODELS:
+        raise Blocked("model_not_allowed", str(body.get("model"))[:60])
+    out = {k: body[k] for k in ANTH_FIELDS if k in body}
+    tools = []
+    for t in body.get("tools") or []:
+        if not isinstance(t, dict) or "input_schema" not in t or t.get("type") not in (None, "custom"):
+            raise Blocked("builtin_tool_blocked", str(t.get("type") or t.get("name") if isinstance(t, dict) else t)[:40])
+        tools.append({k: t[k] for k in ("name", "description", "input_schema") if k in t})
+    if tools:
+        out["tools"] = tools
+    msgs = []
+    for m in body["messages"]:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "system"):
+            raise Blocked("bad_message", str(m.get("role") if isinstance(m, dict) else type(m).__name__)[:30])
+        if m["role"] == "system":            # системные вставки агента посреди диалога: в протоколе их нет
+            c = m.get("content")              # служебные блоки (напр. tool_addition) передаём текстом: картинок тут не бывает
+            parts = [c] if isinstance(c, str) else [b.get("text") or "" if isinstance(b, dict) and b.get("type") == "text"
+                                                    else json.dumps(b, ensure_ascii=False) for b in c or []]
+            txt = "\n\n".join(shield.clean(x) for x in parts if x)
+            if txt:
+                msgs.append({"role": "user", "content": [{"type": "text", "text": "<system>\n" + txt + "\n</system>"}]})
+            continue
+        c = m.get("content")
+        blocks = [{"type": "text", "text": c}] if isinstance(c, str) else c
+        if not isinstance(blocks, list):
+            raise Blocked("bad_content")
+        nb = []
+        for b in blocks:
+            t = b.get("type") if isinstance(b, dict) else None
+            if t == "text":
+                nb.append({"type": "text", "text": shield.clean(b.get("text") or "")})
+            elif t in ("thinking", "redacted_thinking"):
+                continue                     # рассуждения модели назад не шлём: у совместимых провайдеров подпись пустая
+            elif t == "tool_use":
+                nb.append({"type": "tool_use", "id": b.get("id"), "name": b.get("name"),
+                           "input": _clean_json(b.get("input") or {}, shield)})
+            elif t == "tool_result":
+                r = {"type": "tool_result", "tool_use_id": b.get("tool_use_id"),
+                     "content": [{"type": "text", "text": shield.clean(x)} for x in _texts(b.get("content"), "tool_result")]}
+                if b.get("is_error"):
+                    r["is_error"] = True
+                nb.append(r)
+            else:
+                raise Blocked("non_text_part_blocked", str(t)[:40])
+        if nb:
+            msgs.append({"role": m["role"], "content": nb})
+    merged: list = []
+    for m in msgs:                           # соседние сообщения одной роли склеиваем: вставки system дают два user подряд
+        if merged and merged[-1]["role"] == m["role"]:
+            merged[-1]["content"] += m["content"]
+        else:
+            merged.append(m)
+    msgs = merged
+    system = "\n\n".join(shield.clean(x) for x in _texts(body.get("system"), "system") if x)
+    if re.search(r"\[[А-ЯЁA-Z_]+_\d+\]", json.dumps(msgs, ensure_ascii=False)):
+        system = (system + "\n\n" + MASK_NOTE).strip()
+    if system and SYSTEM_MODE == "to_user":
+        if not msgs or msgs[0]["role"] != "user":
+            msgs.insert(0, {"role": "user", "content": []})
+        msgs[0]["content"].insert(0, {"type": "text", "text": "<system>\n" + system + "\n</system>"})
+    elif system:
+        out["system"] = system
+    out["messages"] = msgs
+    return out
+
+
+def restore_anthropic(obj: dict, mp: dict, mpj: dict) -> dict:
+    for b in obj.get("content") or []:
+        for f in ("text", "thinking"):
+            if isinstance(b.get(f), str):
+                b[f] = dp.restore(b[f], mp)
+        if b.get("type") == "tool_use" and "input" in b:
+            b["input"] = json.loads(dp.restore(json.dumps(b["input"], ensure_ascii=False), mpj))
+    return obj
+
+
+class AnthropicStreamRestorer:
+    """События SSE Anthropic: метку на стыке кусков придерживаем; хвост выдаём отдельным delta перед content_block_stop."""
+    FIELD = {"text_delta": "text", "thinking_delta": "thinking", "input_json_delta": "partial_json"}
+
+    def __init__(self, mp: dict, mpj: dict):
+        self.mp, self.mpj, self.hold = mp, mpj, {}
+
+    def event(self, obj: dict) -> list:
+        t, idx = obj.get("type"), obj.get("index")
+        if t == "content_block_delta":
+            d = obj.get("delta") or {}
+            f = self.FIELD.get(d.get("type"))
+            if f and isinstance(d.get(f), str):
+                emit, held = split_hold(self.hold.get(idx, ("", ""))[1] + d[f])
+                self.hold[idx] = (d["type"], held)
+                d[f] = dp.restore(emit, self.mpj if f == "partial_json" else self.mp)
+        elif t == "content_block_stop":
+            dtype, held = self.hold.pop(idx, ("", ""))
+            if held:
+                f = self.FIELD[dtype]
+                tail = dp.restore(held, self.mpj if f == "partial_json" else self.mp)
+                return [{"type": "content_block_delta", "index": idx, "delta": {"type": dtype, f: tail}}, obj]
+        return [obj]
+
+
+# ------------------------------------------------------------------ обратная подстановка
+
+def split_hold(buf: str):
+    """Хвост, который может быть началом метки «[КЛАСС_N]», придерживаем до следующего куска."""
+    i = buf.rfind("[")
+    if i != -1 and "]" not in buf[i:] and len(buf) - i <= HOLD_MAX:
+        return buf[:i], buf[i:]
+    return buf, ""
+
+
+class StreamRestorer:
+    def __init__(self, mp: dict, mpj: dict):
+        self.mp, self.mpj, self.hold = mp, mpj, {}
+
+    def _feed(self, key, text: str, args: bool = False) -> str:
+        buf = self.hold.get(key, "") + text
+        emit, held = split_hold(buf)
+        self.hold[key] = held
+        return dp.restore(emit, self.mpj if args else self.mp)
+
+    def chunk(self, obj: dict) -> dict:
+        for ch in obj.get("choices") or []:
+            idx = ch.get("index", 0)
+            d = ch.get("delta")
+            if not isinstance(d, dict):
+                d = {}
+            for f in ("content", "reasoning_content", "reasoning"):
+                if isinstance(d.get(f), str):
+                    d[f] = self._feed((idx, f), d[f])
+            for tc in d.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if isinstance(fn.get("arguments"), str):
+                    fn["arguments"] = self._feed((idx, "tool", tc.get("index", 0)), fn["arguments"], True)
+            if ch.get("finish_reason"):
+                for key in [k for k in self.hold if k[0] == idx]:
+                    held = self.hold.pop(key)
+                    if not held:
+                        continue
+                    if key[1] == "tool":
+                        tail = dp.restore(held, self.mpj)
+                        for tc in d.get("tool_calls") or []:
+                            if tc.get("index", 0) == key[2]:
+                                fn = tc.setdefault("function", {})
+                                fn["arguments"] = (fn.get("arguments") or "") + tail
+                                break
+                        else:
+                            d.setdefault("tool_calls", []).append({"index": key[2], "function": {"arguments": tail}})
+                    else:
+                        d[key[1]] = (d.get(key[1]) or "") + dp.restore(held, self.mp)
+            if "delta" in ch or d:
+                ch["delta"] = d
+        return obj
+
+
+def restore_response(obj: dict, mp: dict, mpj: dict) -> dict:
+    for ch in obj.get("choices") or []:
+        m = ch.get("message") or {}
+        for f in ("content", "reasoning_content", "reasoning"):
+            if isinstance(m.get(f), str):
+                m[f] = dp.restore(m[f], mp)
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if isinstance(fn.get("arguments"), str):
+                fn["arguments"] = dp.restore(fn["arguments"], mpj)
+    return obj
+
+
+# ------------------------------------------------------------------ канал к провайдеру
+
+class Upstream:
+    def __init__(self, base: str, key: str, transport: str = "auto"):
+        self.base, self.key, self.transport = base.rstrip("/"), key, transport
+
+    def post(self, path: str, payload: bytes):
+        """-> (status, content_type, итератор строк тела). Для stream читаем построчно."""
+        if self.transport in ("auto", "urllib"):
+            try:
+                return self._urllib(path, payload)
+            except (ssl.SSLError, urllib.error.URLError) as e:
+                reason = getattr(e, "reason", e)
+                if self.transport == "auto" and isinstance(reason, ssl.SSLError):
+                    self.transport = "curl"
+                    sys.stderr.write("[llm_gateway] сертификат не принят Python, дальше через curl\n")
+                else:
+                    raise
+        return self._curl(path, payload)
+
+    def _urllib(self, path, payload):
+        req = urllib.request.Request(self.base + path, data=payload, method="POST",
+                                     headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
+        try:
+            r = urllib.request.urlopen(req, timeout=600)
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Content-Type", "application/json"), iter(e.read().splitlines(True))
+        return r.status, r.headers.get("Content-Type", ""), iter(r.readline, b"")
+
+    def _curl(self, path, payload):
+        exe = shutil.which("curl.exe") or shutil.which("curl")
+        if not exe:
+            raise RuntimeError("curl не найден")
+        fd, tmp = tempfile.mkstemp(prefix="hp_", suffix=".json")
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        cfg = f'header = "Authorization: Bearer {self.key}"\nheader = "Content-Type: application/json"\n'
+        p = subprocess.Popen([exe, "-sS", "-N", "-i", "-X", "POST", self.base + path, "-K", "-", "--data-binary", "@" + tmp],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdin.write(cfg.encode())
+        p.stdin.close()
+        status, ctype = 0, ""
+        while True:                                   # заголовки; 1xx пропускаем
+            line = p.stdout.readline()
+            if not line:
+                break
+            s = line.decode("latin-1").strip()
+            if s.startswith("HTTP/"):
+                status, ctype = int(s.split()[1]), ""
+            elif s == "":
+                if status >= 200:
+                    break
+            elif s.lower().startswith("content-type:"):
+                ctype = s.split(":", 1)[1].strip()
+        if not status:
+            err = p.stderr.read().decode("utf-8", "replace")[:300]
+            os.unlink(tmp)
+            raise RuntimeError("curl: " + err)
+
+        def body():
+            try:
+                yield from iter(p.stdout.readline, b"")
+            finally:
+                p.stdout.close()
+                p.wait()
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return status, ctype, body()
+
+
+# ------------------------------------------------------------------ HTTP
+
+def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
+    class H(BaseHTTPRequestHandler):
+        server_version = "llm-gateway/1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj, ctype="application/json"):
+            data = obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if "json" in ctype else ""))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _auth(self):
+            hdr = self.headers.get("Authorization") or ""
+            if not hdr and self.headers.get("x-api-key"):          # клиенты Anthropic шлют ключ в x-api-key
+                hdr = "Bearer " + self.headers["x-api-key"]
+            user = auth.check(hdr)
+            if user is None:
+                self._send(401, {"error": {"message": "неверный или отсутствующий токен прокси", "type": "auth"}})
+            return user
+
+        def do_GET(self):
+            if self.path in ("/health", "/v1/health"):
+                return self._send(200, {"ok": True})
+            if self.path.rstrip("/") == "/v1/models":
+                if self._auth() is None:
+                    return
+                return self._send(200, {"object": "list", "data": [{"id": m, "object": "model"} for m in ALLOWED_MODELS]})
+            self._send(404, {"error": {"message": "not allowed", "type": "blocked_path"}})
+
+        def _read_body(self) -> bytes:
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                out = b""
+                while True:
+                    n = int(self.rfile.readline().strip() or b"0", 16)
+                    if n == 0:
+                        self.rfile.readline()
+                        break
+                    out += self.rfile.read(n)
+                    self.rfile.readline()
+                    if len(out) > MAX_BODY:
+                        raise Blocked("body_too_large")
+                return out
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_BODY:
+                raise Blocked("body_too_large")
+            return self.rfile.read(n)
+
+        def do_POST(self):
+            t0 = time.time()
+            route = urllib.parse.urlsplit(self.path).path.rstrip("/")
+            if route not in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
+                return self._send(404, {"error": {"message": "not allowed", "type": "blocked_path"}})
+            user = self._auth()
+            if user is None:
+                return
+            if route == "/v1/messages/count_tokens":             # оценка на месте: провайдеру ничего не уходит
+                return self._send(200, {"input_tokens": len(self._read_body()) // 4})
+            anth = route == "/v1/messages"
+            shield = shields.get(user)
+            rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "user": user, "path": self.path}
+            try:
+                body = json.loads(self._read_body().decode("utf-8"))
+                rec.update(model=body.get("model"), stream=bool(body.get("stream")), msgs=len(body.get("messages") or []))
+                before = dict(shield.counts)
+                out = (transform_anthropic if anth else transform_request)(body, shield)
+                rec["counts"] = {k: v - before.get(k, 0) for k, v in shield.counts.items() if v != before.get(k, 0)}
+                payload = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                rec["out_bytes"] = len(payload)
+                if DUMP_SENT:                                     # аудит: ровно то, что уходит провайдеру
+                    with open(DUMP_SENT, "ab") as f:
+                        f.write(payload + b"\n")
+                mp, mpj = shield.maps()
+                status, _ctype, lines = upstream.post("/messages" if anth else "/chat/completions", payload)
+            except Blocked as b:
+                rec.update(status="blocked", reason=b.reason, detail=b.detail)
+                self._log(rec, t0)
+                return self._send(400, {"type": "error", "error": {"type": "pdn_blocked", "code": b.reason, "message":
+                    f"Запрос не отправлен: защита ПДн остановила его ({b.reason}{': ' + b.detail if b.detail else ''}). "
+                    "Уберите чувствительные данные из текста или обратитесь к администратору."}})
+            except Exception as e:                       # сбой фильтра или канала: ничего не отправляем
+                rec.update(status="error", reason=type(e).__name__)
+                self._log(rec, t0)
+                return self._send(502, {"type": "error", "error": {"type": "proxy_error", "message": "Прокси: " + type(e).__name__ + ": " + str(e)[:200]}})
+            rec["status"] = status
+            try:
+                if status == 200 and body.get("stream") and anth:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    rs, ev = AnthropicStreamRestorer(mp, mpj), []
+
+                    def flush(ev):
+                        if not ev:
+                            return
+                        data = "\n".join(x[5:].lstrip() for x in ev if x.startswith("data:"))
+                        try:
+                            out_ev = "".join("event: " + str(o.get("type")) + "\ndata: " + json.dumps(o, ensure_ascii=False) + "\n\n"
+                                             for o in rs.event(json.loads(data)))
+                        except ValueError:
+                            out_ev = "\n".join(ev) + "\n\n"
+                        self.wfile.write(out_ev.encode("utf-8"))
+                        self.wfile.flush()
+                    for raw in lines:
+                        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                        if line:
+                            ev.append(line)
+                        else:
+                            flush(ev)
+                            ev = []
+                    flush(ev)
+                    self.close_connection = True
+                elif status == 200 and body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    rs = StreamRestorer(mp, mpj)
+                    for raw in lines:
+                        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                        if not line:
+                            continue
+                        if line.startswith("data:") and line[5:].strip() != "[DONE]":
+                            try:
+                                obj = rs.chunk(json.loads(line[5:].strip()))
+                                line = "data: " + json.dumps(obj, ensure_ascii=False)
+                            except ValueError:
+                                pass
+                        self.wfile.write((line + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
+                    self.close_connection = True
+                else:
+                    data = b"".join(lines)
+                    if status == 200:
+                        data = json.dumps((restore_anthropic if anth else restore_response)(json.loads(data.decode("utf-8")), mp, mpj),
+                                          ensure_ascii=False).encode("utf-8")
+                    self._send(status, data, "application/json")
+            except (BrokenPipeError, ConnectionResetError):
+                rec["reason"] = "client_closed"
+            except Exception as e:
+                rec["reason"] = type(e).__name__
+            self._log(rec, t0)
+
+        def _log(self, rec, t0):
+            rec["ms"] = int((time.time() - t0) * 1000)
+            try:
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                with open(LOG_DIR / "gateway.log", "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+            sys.stderr.write(f"[llm_gateway] {rec.get('model')} {rec.get('status')} {rec.get('reason', '')} {rec['ms']} мс\n")
+    return H
+
+
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def load_tokens(path: str) -> dict:
+    """Файл JSON {"имя пользователя": "токен"}. Токены не короче 20 символов (см. --new-token)."""
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not data:
+        raise SystemExit("файл токенов пуст или не словарь {имя: токен}")
+    for name, tok in data.items():
+        if not isinstance(tok, str) or len(tok) < 20:
+            raise SystemExit(f"токен пользователя {name!r} короче 20 символов: создайте через --new-token")
+    return data
+
+
+def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: str = "127.0.0.1",
+                 tokens: dict | None = None, cert: str | None = None, key: str | None = None, allow_plain: bool = False,
+                 ner: str = "off", safe_words=()):
+    if host not in LOOPBACK:                                   # доступ по сети: только с личными токенами и шифрованием
+        if not tokens:
+            raise SystemExit("для доступа по сети нужны личные токены пользователей (--tokens файл.json)")
+        if not cert and not allow_plain:
+            raise SystemExit("для доступа по сети нужен TLS (--cert и --key): до фильтра запрос идёт с настоящими данными. "
+                             "Открытый HTTP в сети: только с --allow-plain-lan (риск принимает владелец)")
+    global ALLOWED_MODELS, SYSTEM_MODE, SECRETS_MODE
+    models = tuple(m.strip() for m in cfg.get("LLM_GATEWAY_MODELS", "").split(",") if m.strip())
+    mode = cfg.get("LLM_GATEWAY_SYSTEM") or "keep"
+    if mode not in ("keep", "to_user"):
+        raise SystemExit(f"LLM_GATEWAY_SYSTEM: keep или to_user, а не {mode!r}")
+    secrets_mode = cfg.get("LLM_GATEWAY_SECRETS") or "block"
+    if secrets_mode not in ("block", "mask"):
+        raise SystemExit(f"LLM_GATEWAY_SECRETS: block или mask, а не {secrets_mode!r}")
+    if not cfg.get("LLM_GATEWAY_UPSTREAM") or not models:
+        raise SystemExit("нужны LLM_GATEWAY_UPSTREAM (адрес API провайдера с /v1) и LLM_GATEWAY_MODELS (модели через запятую)")
+    ALLOWED_MODELS, SYSTEM_MODE, SECRETS_MODE = models, mode, secrets_mode
+    d = dp.Dictionary.from_json(dict_path) if dict_path else None
+    shields = Shields(d, level, ner, safe_words)
+    up = Upstream(cfg["LLM_GATEWAY_UPSTREAM"], cfg.get("LLM_GATEWAY_API_KEY", ""), cfg.get("LLM_GATEWAY_TRANSPORT", "auto"))
+    srv = ThreadingHTTPServer((host, port), make_handler(shields, up, Auth(tokens, cfg.get("LLM_GATEWAY_TOKEN", ""))))
+    srv.daemon_threads = True
+    if cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)   # рукопожатие в потоке клиента
+    return srv, shields
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--env-file", help="файл КЛЮЧ=значение с LLM_GATEWAY_* (переменные окружения главнее)")
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--level", default="standard", choices=dp.LEVELS)
+    ap.add_argument("--dict", dest="dict_path")
+    ap.add_argument("--dump-sent", dest="dump_sent", help="файл: копия каждого запроса, ушедшего провайдеру (после обезличивания), для аудита")
+    ap.add_argument("--host", default="127.0.0.1", help="адрес прослушивания; не 127.0.0.1 = доступ по сети (нужны --tokens и TLS)")
+    ap.add_argument("--tokens", help="JSON {\"имя\": \"токен\"}: личные токены пользователей (у каждого своя карта замен)")
+    ap.add_argument("--cert", help="сертификат TLS (PEM)")
+    ap.add_argument("--key", help="закрытый ключ TLS (PEM)")
+    ap.add_argument("--allow-plain-lan", action="store_true", help="разрешить открытый HTTP в сети (не рекомендуется)")
+    ap.add_argument("--new-token", metavar="ИМЯ", help="напечатать новый случайный токен для пользователя и выйти")
+    ap.add_argument("--ner", default="off", choices=["off", "auto", "require"],
+                    help="распознавание имён библиотекой natasha: по умолчанию off (auto может блокировать документы из-за остатков; лучше словарь)")
+    ap.add_argument("--safe-words", help="файл: слова, которые нельзя маскировать как имена (товары, должности), по слову в строке")
+    a = ap.parse_args(argv)
+    if a.new_token:
+        print(json.dumps({a.new_token: secrets.token_urlsafe(24)}, ensure_ascii=False))
+        return 0
+    global DUMP_SENT
+    DUMP_SENT = a.dump_sent
+    cfg = load_cfg(a.env_file)
+    if not cfg.get("LLM_GATEWAY_API_KEY"):
+        print("нет LLM_GATEWAY_API_KEY (переменная окружения или --env-file)", file=sys.stderr)
+        return 2
+    port = a.port or int(cfg.get("LLM_GATEWAY_PORT") or 8787)
+    tokens = load_tokens(a.tokens) if a.tokens else None
+    safe = [l.strip() for l in Path(a.safe_words).read_text(encoding="utf-8-sig").splitlines() if l.strip() and not l.startswith("#")] if a.safe_words else []
+    srv, _ = build_server(cfg, port, a.level, a.dict_path or cfg.get("LLM_GATEWAY_DICT"), a.host, tokens, a.cert, a.key, a.allow_plain_lan, a.ner, safe)
+    scheme = "https" if a.cert else "http"
+    print(f"llm_gateway: {scheme}://{a.host}:{port}/v1  уровень={a.level} system={SYSTEM_MODE} секреты={SECRETS_MODE} пользователей={len(tokens or {}) or 'локальный режим'} "
+          f"модели={', '.join(ALLOWED_MODELS)}", file=sys.stderr)
+    if not (a.dict_path or cfg.get("LLM_GATEWAY_DICT")):
+        print("ВНИМАНИЕ: словарь имён и компаний не задан (--dict): отдельные имена и названия фильтр ловит только эвристикой.", file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
