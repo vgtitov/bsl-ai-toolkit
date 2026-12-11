@@ -47,7 +47,7 @@ def main(argv=None) -> int:
 
     from onec_verify import resolve_bin
     bin_ = resolve_bin(a.bin)
-    # runner фиксирует DEFAULT_BIN в момент импорта — env выставляем ДО импорта apply.*
+    # runner читает ONEC_1CV8_BIN при каждом вызове enterprise_cmd/designer_cmd
     os.environ["ONEC_1CV8_BIN"] = bin_
     work = Path(a.work) if a.work else Path(tempfile.gettempdir()) / "onec_cfe_build"
     os.environ["ONEC_REMOTE_WORKDIR"] = str(work)
