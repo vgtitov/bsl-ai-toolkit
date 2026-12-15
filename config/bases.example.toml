@@ -1,0 +1,19 @@
+# Реестр баз 1С — шаблон. Скопируй в config/bases.<org>.toml своего командного репозитория
+# (или укажи путь в ONEC_BASES_REGISTRY) и заполни своими базами. Паролей здесь нет:
+# логин ONEC_IB_USER, пароль ONEC_IB_PASS_<КЛЮЧ> в личном .env (КЛЮЧ = ключ записи).
+#
+# Ключ записи — имя базы в ВЕРХНЕМ регистре. По нему работает `--base <имя>` у
+# scripts/designer_sync.py и scripts/onec_verify.py: строка подключения, --host и --contour
+# берутся из записи, явный ключ командной строки сильнее.
+#
+# Поля, которые читает toolkit:
+#   conn      — «СерверПриложений\\ИмяБазы» (для /S); обязательно;
+#   ssh_host  — алиас SSH-хоста рядом с кластером (~/.ssh/config) для --host; пусто — SSH нет;
+#   writable  - only true permits mutating commands or smoke via an alias;
+#   env       — prod | preprod | test | dev | archive (печатается при запуске);
+#   terminal  — RDP-терминал (подсказка, если SSH нет).
+# Остальные поля — для людей и генераторов документации команды.
+
+[bases]
+MYCOMPANY_ERP      = { conn = "app-server-01\\MyCompany_ERP", env = "prod", writable = false, ssh_host = "rds-01", terminal = "rds-01" }
+MYCOMPANY_ERP_TEST = { conn = "test-app-01\\MyCompany_ERP_Test", env = "test", writable = true, ssh_host = "rds-01", terminal = "rds-01" }
