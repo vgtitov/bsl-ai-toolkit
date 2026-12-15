@@ -62,7 +62,7 @@ def resolve_bin(explicit: str | None = None) -> str:
 def default_workdir(host: str | None) -> str:
     """Рабочий каталог: на сервере — ONEC_REMOTE_WORKDIR, локально — временный каталог
     ЭТОЙ машины (серверный D:\\src у разработчика обычно не существует)."""
-    if host:
+    if host and host.strip().lower() != "local":   # --host local — платформа этой машины
         return os.environ.get("ONEC_REMOTE_WORKDIR", r"D:\src") + r"\smoke"
     import tempfile
     return str(Path(tempfile.gettempdir()) / "onec_smoke")
@@ -80,7 +80,8 @@ def build_parser():
         description="Лестница тестирования 1С: синтакс-контроль (ступень 1) и смоук (ступень 2)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--base", required=True, help="каталог файловой ИБ или сервер\\база")
+    common.add_argument("--base", required=True,
+                        help="каталог файловой ИБ, сервер\\база или имя базы из реестра (подставит --host и --contour)")
     common.add_argument("--host", help="алиас ssh сервера 1С; без него — платформа этой машины")
     common.add_argument("--contour", help="ключ пароля ONEC_IB_PASS_<КЛЮЧ> (имя базы UPPER)")
     common.add_argument("--bin", help="путь к 1cv8(.exe)")
@@ -244,6 +245,8 @@ def main(argv=None):
     if a.cmd == "serve":
         return _serve(a)
 
+    from ib_registry import resolve_base_args
+    resolve_base_args(a, writes=(a.cmd == "smoke"))   # smoke executes application code
     os.environ["ONEC_1CV8_BIN"] = resolve_bin(a.bin)
     from designer_sync import resolve_cred
     from onec_metadata.apply import smoke as smoke_mod

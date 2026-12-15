@@ -667,7 +667,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Точечный dump/load объектов 1С пакетным Конфигуратором")
     sub = ap.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--base", required=True, help="каталог файловой ИБ или сервер\\база")
+    common.add_argument("--base", required=True,
+                        help="каталог файловой ИБ, сервер\\база или имя базы из реестра (подставит --host и --contour)")
     common.add_argument("--out", default="designer_src", help="каталог выгрузки (по умолчанию ./designer_src)")
     common.add_argument("--ext", help="имя расширения (иначе основная конфигурация)")
     common.add_argument("--contour", help="ключ пароля ONEC_IB_PASS_<КЛЮЧ>; КЛЮЧ = имя базы UPPER (см. bases.*.toml), напр. MYBASE_ERP_TEST")
@@ -684,8 +685,8 @@ def main(argv=None):
     p = sub.add_parser("status", help="изменённые файлы каталога выгрузки")
     p.add_argument("--out", default="designer_src")
     p = sub.add_parser("deploy-extension", help="полный деплой расширения из исходников (--host обязателен)")
-    p.add_argument("--base", required=True, help="каталог файловой ИБ или сервер\\база")
-    p.add_argument("--host", required=True, help="алиас ssh хоста рядом с кластером (~/.ssh/config)")
+    p.add_argument("--base", required=True, help="каталог файловой ИБ, сервер\\база или имя базы из реестра")
+    p.add_argument("--host", help="алиас ssh хоста рядом с кластером (~/.ssh/config); по реестру — ssh_host базы")
     p.add_argument("--ext", required=True, help="имя расширения (создаётся, если ещё не существует)")
     p.add_argument("--src", required=True, help="каталог исходников расширения (Configuration.xml внутри)")
     p.add_argument("--contour", help="ключ пароля ONEC_IB_PASS_<КЛЮЧ>")
@@ -705,6 +706,14 @@ def main(argv=None):
     p.add_argument("--force", action="store_true", help="unlock: отменить локальные изменения захваченного; update: согласие на новые/удалённые объекты")
     p = sub.add_parser("updatedb", parents=[common], help="UpdateDBCfg (основная или --ext)")
     a = ap.parse_args(argv)
+
+    if getattr(a, "base", None):
+        from ib_registry import resolve_base_args
+        writes = a.cmd in ("load", "deploy-extension", "updatedb") or (
+            a.cmd == "repo" and a.op != "history")
+        resolve_base_args(a, writes=writes)
+    if a.cmd == "deploy-extension" and not a.host:
+        ap.error("deploy-extension: нужен --host (или имя базы из реестра с ssh_host)")
 
     if getattr(a, "host", None) and a.host.strip().lower() != "local":   # у status нет --host
         require_remote_bin()
