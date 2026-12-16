@@ -32,6 +32,8 @@ $env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = "$out"
 # compact before the window runs out: room for the answer plus a margin
 $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW = "$([int](($ctx - $out) * 0.875))"
 $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+# account connectors (claude.ai MCP) talk to the vendor directly, bypassing the gateway
+$env:ENABLE_CLAUDEAI_MCP_SERVERS = "false"
 Write-Host "Claude Code -> $m via $url" -ForegroundColor Green
 & claude @args
 exit $LASTEXITCODE

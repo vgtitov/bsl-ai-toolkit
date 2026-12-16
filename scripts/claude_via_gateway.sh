@@ -30,5 +30,7 @@ export CLAUDE_CODE_MAX_OUTPUT_TOKENS="$out"
 # compact before the window runs out: room for the answer plus a margin
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$(( (ctx - out) * 7 / 8 ))"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+# account connectors (claude.ai MCP) talk to the vendor directly, bypassing the gateway
+export ENABLE_CLAUDEAI_MCP_SERVERS=false
 echo "Claude Code -> $m via $url" >&2
 exec claude "$@"
