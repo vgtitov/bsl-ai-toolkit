@@ -13,6 +13,7 @@
   python scripts/atlassian.py conf tree 123456700 --depth 2   # дерево раздела
   python scripts/atlassian.py conf search "критерии приёмки"
   python scripts/atlassian.py conf publish docs/page.md --parent 123456701
+                                    # строка из ![подпись](снимок.png) — картинка; файл грузится вложением
 
 Окружение (.env в CWD/корне репо подхватывается, уже установленное не перетирается):
   JIRA_URL / CONFLUENCE_URL          — базовые URL (https://jira.example.com)
@@ -230,9 +231,35 @@ def _inline(s: str) -> str:
     return "".join(out)
 
 
+_IMG = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+_IMG_LINE = re.compile(r"(?:\s*!\[[^\]]*\]\([^)\s]+\))+\s*")
+IMG_WIDTH = 320  # телефонный снимок в полный рост — читаемо и не на весь экран
+
+
+def _is_url(src: str) -> bool:
+    return bool(re.match(r"https?://", src))
+
+
+def md_images(md: str) -> list[str]:
+    """Локальные картинки страницы (пути как в md): строки, состоящие только из ![подпись](файл)."""
+    out = []
+    for ln in md.splitlines():
+        if _IMG_LINE.fullmatch(ln):
+            out += [src for _, src in _IMG.findall(ln) if not _is_url(src) and src not in out]
+    return out
+
+
+def _image(alt: str, src: str) -> str:
+    ref = (f'<ri:url ri:value="{_html.escape(src, quote=True)}"/>' if _is_url(src)
+           else f'<ri:attachment ri:filename="{_html.escape(os.path.basename(src), quote=True)}"/>')
+    return f'<ac:image ac:width="{IMG_WIDTH}" ac:alt="{_html.escape(alt, quote=True)}">{ref}</ac:image>'
+
+
 def md_to_storage(md: str) -> str:
     """Простой markdown → Confluence storage XHTML: ##/###, **bold**, `код`,
-    [ссылки](url), - и 1. списки, | таблицы, абзацы. `# титул` пропускается."""
+    [ссылки](url), - и 1. списки, | таблицы, абзацы. `# титул` пропускается.
+    Строка только из картинок `![подпись](файл.png)` — картинки в ряд: локальный файл — вложение страницы
+    (грузит conf publish), http(s) — внешний адрес."""
     lines = md.splitlines()
     out, i = [], 0
     while i < len(lines):
@@ -278,9 +305,30 @@ def md_to_storage(md: str) -> str:
                 i += 1
             out.append("<ol>" + "".join(items) + "</ol>")
             continue
+        if _IMG_LINE.fullmatch(ln):
+            out.append("<p>" + " ".join(_image(a, src) for a, src in _IMG.findall(ln)) + "</p>")
+            i += 1
+            continue
         out.append(f"<p>{_inline(ln.strip())}</p>")
         i += 1
     return "".join(out)
+
+
+def _upload(pid: str, path: str) -> str:
+    """Вложение страницы: есть с таким именем — новая версия, нет — новое. Возвращает «added»/«updated»."""
+    name = os.path.basename(path)
+    q = urllib.parse.urlencode({"filename": name})
+    hit = _req("CONFLUENCE", f"/rest/api/content/{pid}/child/attachment?{q}").get("results") or []
+    url = _base("CONFLUENCE") + f"/rest/api/content/{pid}/child/attachment" + (f"/{hit[0]['id']}/data" if hit else "")
+    b = "----atl" + os.urandom(8).hex()
+    with open(path, "rb") as f:
+        data = f.read()
+    body = (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{name}"; filename*=UTF-8\'\'{urllib.parse.quote(name)}\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{b}--\r\n".encode()
+    hdrs = {**_headers("CONFLUENCE"), "X-Atlassian-Token": "no-check", "Content-Type": f"multipart/form-data; boundary={b}"}
+    with urllib.request.urlopen(urllib.request.Request(url, data=body, method="POST", headers=hdrs), timeout=120):
+        pass
+    return "updated" if hit else "added"
 
 
 def _space_titles(space: str, cap: int = 1000) -> list[str]:
@@ -321,8 +369,18 @@ def conf_publish(path: str, parent: str, title: str | None, dry: bool, linkify: 
         m = re.search(r"^# (.+)$", md, re.M)
         title = m.group(1).strip() if m else os.path.splitext(os.path.basename(path))[0]
     storage = md_to_storage(md)
+    base_dir = os.path.dirname(os.path.abspath(path))
+    images = [os.path.join(base_dir, src) for src in md_images(md)]
+    missing = [p for p in images if not os.path.isfile(p)]
+    if missing:  # страница без картинки хуже, чем неопубликованная: сначала файлы
+        raise SystemExit("нет файлов картинок: " + ", ".join(missing))
+    names = [os.path.basename(p) for p in images]
+    if len(set(names)) != len(names):
+        raise SystemExit("у картинок совпадают имена файлов — вложения страницы различаются только по имени")
     if dry:
         print(f"TITLE: {title}\n{storage}")
+        for p in images:
+            print(f"вложение: {p}")
         return 0
     parent_id = conf_page_id(parent)
     space = (_req("CONFLUENCE", f"/rest/api/content/{parent_id}?expand=space").get("space") or {}).get("key")
@@ -337,8 +395,13 @@ def conf_publish(path: str, parent: str, title: str | None, dry: bool, linkify: 
             print(f"! страница «{u}» не найдена в пространстве {space}: название осталось текстом")
     q = urllib.parse.urlencode({"cql": f'space = "{space}" and title = "{title}"', "limit": "1"})
     hit = _req("CONFLUENCE", f"/rest/api/content/search?{q}").get("results") or []
+    def attach(pid):
+        for p in images:
+            print(f"вложение {_upload(pid, p)}: {os.path.basename(p)}")
+
     if hit:
         pid = hit[0]["id"]
+        attach(pid)  # сначала файлы: оборвётся загрузка — текст страницы останется прежним, без ссылок в пустоту
         ver = (_req("CONFLUENCE", f"/rest/api/content/{pid}?expand=version").get("version") or {}).get("number", 0) + 1
         _req("CONFLUENCE", f"/rest/api/content/{pid}", method="PUT", payload={
             "id": pid, "type": "page", "title": title, "version": {"number": ver},
@@ -349,7 +412,13 @@ def conf_publish(path: str, parent: str, title: str | None, dry: bool, linkify: 
             "type": "page", "title": title, "space": {"key": space},
             "ancestors": [{"id": int(parent_id)}],
             "body": {"storage": {"value": storage, "representation": "storage"}}})
-        print(f"created: {title} id={d.get('id')}")
+        pid = d.get("id")
+        print(f"created: {title} id={pid}")
+        try:  # новой странице вложения можно дать только после создания
+            attach(pid)
+        except Exception:
+            print(f"! страница создана, но не все картинки загружены — повторите conf publish: догрузит недостающие")
+            raise
     import structure_check
     res = structure_check.analyze(title, _child_titles(parent_id))
     if res["verdict"] != "не трогать":
