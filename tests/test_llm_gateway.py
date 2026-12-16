@@ -416,15 +416,31 @@ class ProxyTest(unittest.TestCase):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
+        import os
+        import shutil
+        import tempfile
         up = ThreadingHTTPServer(("127.0.0.1", 0), Redir)
         threading.Thread(target=up.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{up.server_address[1]}"
+        rc = Path(tempfile.mkdtemp())                                  # .curlrc с -L: curl обязан его не читать (-q)
+        for n in (".curlrc", "_curlrc"):
+            (rc / n).write_text("location\n", encoding="utf-8")
+        old = os.environ.get("CURL_HOME")
+        os.environ["CURL_HOME"] = str(rc)
         try:
-            st, _, body = hp.Upstream(f"http://127.0.0.1:{up.server_address[1]}", KEY, "urllib").post("/chat/completions", b"{}")
-            list(body)
+            transports = ["urllib"] + (["curl"] if shutil.which("curl") or shutil.which("curl.exe") else [])
+            for tr in transports:
+                hits.clear()
+                st, _, body = hp.Upstream(base, KEY, tr).post("/chat/completions", b"{}")
+                list(body)
+                self.assertEqual(st, 302, tr)
+                self.assertEqual(len(hits), 1, tr)                     # второй запрос с ключом никуда не ушёл
         finally:
             up.shutdown()
-        self.assertEqual(st, 302)
-        self.assertEqual(len(hits), 1)                                 # второй запрос с ключом никуда не ушёл
+            if old is None:
+                os.environ.pop("CURL_HOME", None)
+            else:
+                os.environ["CURL_HOME"] = old
 
     def test_anthropic_label_split_between_block_start_and_delta(self):
         mp = {"[ЧЕЛОВЕК_1]": PERSON}

@@ -620,7 +620,9 @@ class Upstream:
         with os.fdopen(fd, "wb") as f:
             f.write(payload)
         cfg = f'header = "Authorization: Bearer {self.key}"\nheader = "Content-Type: application/json"\n'
-        p = subprocess.Popen([exe, "-sS", "-N", "-i", "-X", "POST", self.base + path, "-K", "-", "--data-binary", "@" + tmp],
+        # -q первым: не читать .curlrc (там могут быть -L или прокси); без переадресации ключ не уйдёт на чужой адрес
+        p = subprocess.Popen([exe, "-q", "-sS", "-N", "-i", "--max-redirs", "0", "-X", "POST", self.base + path, "-K", "-",
+                              "--data-binary", "@" + tmp],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p.stdin.write(cfg.encode())
         p.stdin.close()
