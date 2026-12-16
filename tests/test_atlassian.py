@@ -145,3 +145,8 @@ def test_publish_existing_page_uploads_before_text(monkeypatch, tmp_path):
     with pytest.raises(OSError):
         atlassian.conf_publish(str(f), "99", None, False, linkify=False)
     assert order == ["file"]  # загрузка упала — текст страницы не тронут
+
+
+def test_md_blockquote_lines_one_block():
+    out = atlassian.md_to_storage("> первая `{x}`\n> вторая\n\nабзац")
+    assert out == "<blockquote><p>первая <code>{x}</code><br/>вторая</p></blockquote><p>абзац</p>"

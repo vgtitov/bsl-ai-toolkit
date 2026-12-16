@@ -257,7 +257,7 @@ def _image(alt: str, src: str) -> str:
 
 def md_to_storage(md: str) -> str:
     """Простой markdown → Confluence storage XHTML: ##/###, **bold**, `код`,
-    [ссылки](url), - и 1. списки, | таблицы, абзацы. `# титул` пропускается.
+    [ссылки](url), - и 1. списки, | таблицы, > цитаты, абзацы. `# титул` пропускается.
     Строка только из картинок `![подпись](файл.png)` — картинки в ряд: локальный файл — вложение страницы
     (грузит conf publish), http(s) — внешний адрес."""
     lines = md.splitlines()
@@ -290,6 +290,13 @@ def md_to_storage(md: str) -> str:
                 tag = "th" if ri == 0 else "td"
                 body.append("<tr>" + "".join(f"<{tag}>{_inline(c)}</{tag}>" for c in cells) + "</tr>")
             out.append("<table><tbody>" + "".join(body) + "</tbody></table>")
+            continue
+        if ln.startswith(">"):  # цитата: подряд идущие строки «> …» — один блок, строки через перенос
+            block = []
+            while i < len(lines) and lines[i].startswith(">"):
+                block.append(_inline(lines[i][1:].strip()))
+                i += 1
+            out.append("<blockquote><p>" + "<br/>".join(block) + "</p></blockquote>")
             continue
         if re.match(r"^\s*[-*] ", ln):
             items = []
