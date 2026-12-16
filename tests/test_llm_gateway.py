@@ -253,7 +253,7 @@ class ProxyTest(unittest.TestCase):
     def test_models_list_is_local_and_limited(self):
         req = urllib.request.Request(self.base + "/models", headers={"Authorization": "Bearer local"})
         ids = [m["id"] for m in json.loads(urllib.request.urlopen(req).read())["data"]]
-        self.assertEqual(sorted(ids), sorted(hp.ALLOWED_MODELS))
+        self.assertEqual(sorted(ids), sorted(self.shield.opts.models))
         self.assertEqual(self.up.requests, [])
 
     # ---------------- протокол Anthropic (Claude Code / Claude Desktop)
@@ -335,6 +335,41 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(tail[0]["choices"][0]["delta"]["content"], "[ЧЕЛ")             # хвост не потерян
         self.assertEqual(rs.flush(), [])
 
+    def test_openai_multiline_sse_event_restored(self):
+        rs_up = self.up
+
+        class Multi(BaseHTTPRequestHandler):                 # провайдер шлёт JSON события в двух строках data:
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                rs_up.requests.append(body)
+                label = body["messages"][-1]["content"].split()[-1]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                ch = json.dumps({"choices": [{"index": 0, "delta": {"content": "ответ " + label}}]}, ensure_ascii=False, indent=1)
+                self.wfile.write(("data: " + ch.replace("\n", "\ndata: ") + "\n\ndata: [DONE]\n\n").encode("utf-8"))
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), Multi)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        cfg = {"LLM_GATEWAY_UPSTREAM": f"http://127.0.0.1:{up.server_address[1]}", "LLM_GATEWAY_API_KEY": KEY,
+               "LLM_GATEWAY_TRANSPORT": "urllib", "LLM_GATEWAY_MODELS": "test-model"}
+        srv, _ = hp.build_server(cfg, 0, "standard", None)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions",
+                                         data=json.dumps({"model": "test-model", "stream": True, "messages": [
+                                             {"role": "user", "content": "Клиент " + PERSON}]}, ensure_ascii=False).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            out = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
+        finally:
+            srv.shutdown()
+            up.shutdown()
+        self.assertIn("Иванович", out)                               # метка из многострочного события раскрыта
+        self.assertIn("data: [DONE]", out)
+
     def test_upstream_must_be_https(self):
         cfg = {"LLM_GATEWAY_API_KEY": KEY, "LLM_GATEWAY_MODELS": "m", "LLM_GATEWAY_UPSTREAM": "http://provider.example/v1"}
         with self.assertRaises(SystemExit):
@@ -357,7 +392,7 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(self.up.requests, [])
 
     def test_secret_masked_and_restored(self):
-        hp.SECRETS_MODE = "mask"
+        self.shield.opts.secrets = "mask"
         try:
             r = self.chat(self.CONF)
             self.assertEqual(r.status, 200)
@@ -376,14 +411,14 @@ class ProxyTest(unittest.TestCase):
                            and d["delta"].get("type") == "input_json_delta")
             self.assertIn(self.PW, json.loads(args)["text"])
         finally:
-            hp.SECRETS_MODE = "block"
+            self.shield.opts.secrets = "block"
 
     def test_anthropic_system_keep_mode(self):
-        hp.SYSTEM_MODE = "keep"
+        self.shield.opts.system = "keep"
         try:
             r = self.anth([{"role": "user", "content": TEXT}], system="Ты помощник. Звонить " + PHONE)
         finally:
-            hp.SYSTEM_MODE = "to_user"
+            self.shield.opts.system = "to_user"
         self.assertEqual(r.status, 200)
         sent = self.up.requests[0]
         self.assertIn("Ты помощник.", sent["system"])                     # поле system остаётся, но обезличено
@@ -479,7 +514,7 @@ class MultiUserTest(unittest.TestCase):
         hp.LOG_DIR = Path(__import__("tempfile").mkdtemp())
         cls.up = FakeUpstream()
         cls.cfg = {"LLM_GATEWAY_UPSTREAM": cls.up.base, "LLM_GATEWAY_API_KEY": KEY, "LLM_GATEWAY_TRANSPORT": "urllib", "LLM_GATEWAY_MODELS": "test-model, test-small", "LLM_GATEWAY_SYSTEM": "to_user"}
-        cls.srv, _ = hp.build_server(cls.cfg, 0, "standard", None, tokens={"alice": cls.A, "bob": cls.B})
+        cls.srv, cls.srv_shields = hp.build_server(cls.cfg, 0, "standard", None, tokens={"alice": cls.A, "bob": cls.B})
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}/v1"
 
@@ -505,19 +540,27 @@ class MultiUserTest(unittest.TestCase):
     def test_users_do_not_share_placeholder_maps(self):
         a = json.loads(self.chat(self.A, "Клиент " + PERSON + ". Привет").read())          # у alice появилась метка [ЧЕЛОВЕК_N]
         self.assertIn(PERSON, a["choices"][0]["message"]["content"])
-        alice = json.loads(self.chat(self.A, "SAYPH").read())["choices"][0]["message"]["content"]
+        alice = json.loads(self.chat(self.A, "Клиент " + PERSON + ". SAYPH").read())["choices"][0]["message"]["content"]
         bob = json.loads(self.chat(self.B, "SAYPH").read())["choices"][0]["message"]["content"]
-        self.assertIn(PERSON, alice)                          # у alice метка раскрылась
+        self.assertIn(PERSON, alice)                          # у alice метка из этого запроса раскрылась
         self.assertNotIn(PERSON, bob)                         # у bob та же метка остаётся меткой: карты чужих не видны
         self.assertEqual(bob, "[ЧЕЛОВЕК_1]")
+        alone = json.loads(self.chat(self.A, "SAYPH").read())["choices"][0]["message"]["content"]
+        self.assertEqual(alone, "[ЧЕЛОВЕК_1]")                # метку не из этого запроса шлюз не раскрывает
 
     def test_network_start_requires_tokens_and_tls(self):
         with self.assertRaises(SystemExit):
             hp.build_server(self.cfg, 0, "standard", None, host="0.0.0.0")                       # без токенов
         with self.assertRaises(SystemExit):
-            hp.build_server(self.cfg, 0, "standard", None, host="0.0.0.0", tokens={"u": "u" * 24})   # без TLS
-        srv, _ = hp.build_server(self.cfg, 0, "standard", None, host="0.0.0.0", tokens={"u": "u" * 24}, allow_plain=True)
-        srv.server_close()
+            hp.build_server(self.cfg, 0, "standard", None, host="0.0.0.0", tokens={"u": "u" * 24})   # без TLS: никаких исключений
+
+    def test_two_gateways_keep_own_settings(self):
+        cfg2 = {**self.cfg, "LLM_GATEWAY_SECRETS": "mask", "LLM_GATEWAY_MODELS": "other-model"}
+        srv2, sh2 = hp.build_server(cfg2, 0, "standard", None)
+        srv2.server_close()
+        self.assertEqual(sh2.opts.models, ("other-model",))
+        self.assertEqual(self.srv_shields.opts.models, ("test-model", "test-small"))   # первый шлюз не изменился
+        self.assertEqual(self.srv_shields.opts.secrets, "block")
 
     def test_token_file_rules(self):
         d = Path(__import__("tempfile").mkdtemp())

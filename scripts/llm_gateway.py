@@ -50,16 +50,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import depersonalize as dp
 
-ALLOWED_MODELS: tuple = ()         # из LLM_GATEWAY_MODELS (build_server)
-SYSTEM_MODE = "keep"               # из LLM_GATEWAY_SYSTEM (build_server)
-SECRETS_MODE = "block"             # из LLM_GATEWAY_SECRETS (build_server): block | mask
+
+
+class Opts:
+    """Настройки одного шлюза (build_server): у каждого экземпляра свои, без глобальных переменных."""
+
+    def __init__(self, models=(), system: str = "keep", secrets: str = "block", dump: str | None = None):
+        self.models, self.system, self.secrets, self.dump = tuple(models), system, secrets, dump
+
+
 ALLOWED_FIELDS = ("model", "messages", "stream", "stream_options", "temperature", "top_p", "max_tokens",
                   "max_completion_tokens", "tools", "tool_choice", "parallel_tool_calls", "stop", "seed",
                   "presence_penalty", "frequency_penalty", "reasoning_effort", "response_format", "n")
 MAX_BODY = 16 * 1024 * 1024
 HOLD_MAX = 40                      # длиннее самой длинной метки [КЛАСС_N]: дальше "[" считаем обычным текстом
 LOG_DIR = Path.home() / ".llm_gateway"
-DUMP_SENT = None                   # путь файла: копия каждого запроса, ушедшего провайдеру (--dump-sent), для аудита
 
 
 class Blocked(Exception):
@@ -103,8 +108,9 @@ def _letters(n: int) -> str:
 
 
 class Shield:
-    def __init__(self, dictionary=None, level: str = "standard", ner: str = "off", safe_words=()):
+    def __init__(self, dictionary=None, level: str = "standard", ner: str = "off", safe_words=(), opts: Opts | None = None):
         self.dictionary, self.level, self.ner = dictionary, level, ner
+        self.opts = opts or Opts()
         stems: set = set()
         for w in (*SAFE_DEFAULT, *safe_words):                  # основа слова ловит падежи: Покупатель -> Покупателю, Продавец -> Продавца
             w = (w or "").strip()
@@ -179,7 +185,7 @@ class Shield:
         hit = self.cache.get(h)
         if hit is not None:
             return hit
-        if SECRETS_MODE == "mask":
+        if self.opts.secrets == "mask":
             with self.lock:
                 text = self._mask_secrets(text)
         protected, table, tag = self._protect(text)
@@ -199,22 +205,27 @@ class Shield:
         self.cache[h] = res.clean
         return res.clean
 
-    def maps(self):
+    def maps(self, sent: str | None = None):
+        """Карта для ответа: только метки, ушедшие в этом запросе (агент шлёт историю целиком, связность не теряется).
+        Метку, которую модель выдумала или взяла не из этого запроса, шлюз не раскрывает."""
         mp = {**self.session.mapping(), **self.secrets}
+        if sent is not None:
+            mp = {k: v for k, v in mp.items() if k in sent}
         return mp, {k: json.dumps(v, ensure_ascii=False)[1:-1] for k, v in mp.items()}
 
 
 class Shields:
     """Свой фильтр, карта замен и кэш на каждого пользователя: метки одного человека не видны другому."""
 
-    def __init__(self, dictionary=None, level: str = "standard", ner: str = "off", safe_words=()):
+    def __init__(self, dictionary=None, level: str = "standard", ner: str = "off", safe_words=(), opts: Opts | None = None):
         self.dictionary, self.level, self.ner, self.safe_words = dictionary, level, ner, tuple(safe_words)
+        self.opts = opts or Opts()
         self._by, self._mu = {}, threading.Lock()
 
     def get(self, user: str) -> Shield:
         with self._mu:
             if user not in self._by:
-                self._by[user] = Shield(self.dictionary, self.level, self.ner, self.safe_words)
+                self._by[user] = Shield(self.dictionary, self.level, self.ner, self.safe_words, self.opts)
             return self._by[user]
 
 
@@ -276,7 +287,7 @@ def transform_request(body: dict, shield: Shield) -> dict:
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
         raise Blocked("bad_request", "нет messages")
     model = body.get("model")
-    if model not in ALLOWED_MODELS:
+    if model not in shield.opts.models:
         raise Blocked("model_not_allowed", str(model)[:60])
     out = {k: body[k] for k in ALLOWED_FIELDS if k in body}
     for t in body.get("tools") or []:
@@ -347,7 +358,7 @@ def _texts(blocks, where: str) -> list:
 def transform_anthropic(body: dict, shield: Shield) -> dict:
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
         raise Blocked("bad_request", "нет messages")
-    if body.get("model") not in ALLOWED_MODELS:
+    if body.get("model") not in shield.opts.models:
         raise Blocked("model_not_allowed", str(body.get("model"))[:60])
     out = {k: body[k] for k in ANTH_FIELDS if k in body}
     tools = []
@@ -404,7 +415,7 @@ def transform_anthropic(body: dict, shield: Shield) -> dict:
     system = "\n\n".join(shield.clean(x) for x in _texts(body.get("system"), "system") if x)
     if re.search(r"\[[А-ЯЁA-Z_]+_\d+\]", json.dumps(msgs, ensure_ascii=False)):
         system = (system + "\n\n" + MASK_NOTE).strip()
-    if system and SYSTEM_MODE == "to_user":
+    if system and shield.opts.system == "to_user":
         if not msgs or msgs[0]["role"] != "user":
             msgs.insert(0, {"role": "user", "content": []})
         msgs[0]["content"].insert(0, {"type": "text", "text": "<system>\n" + system + "\n</system>"})
@@ -636,7 +647,7 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
             if self.path.rstrip("/") == "/v1/models":
                 if self._auth() is None:
                     return
-                return self._send(200, {"object": "list", "data": [{"id": m, "object": "model"} for m in ALLOWED_MODELS]})
+                return self._send(200, {"object": "list", "data": [{"id": m, "object": "model"} for m in shields.opts.models]})
             self._send(404, {"error": {"message": "not allowed", "type": "blocked_path"}})
 
         def _read_body(self) -> bytes:
@@ -677,17 +688,17 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                 body = json.loads(self._read_body().decode("utf-8"))
                 if not isinstance(body, dict):
                     raise Blocked("bad_request")
-                rec.update(model=body.get("model") if body.get("model") in ALLOWED_MODELS else "other",
+                rec.update(model=body.get("model") if body.get("model") in shields.opts.models else "other",
                            stream=bool(body.get("stream")), msgs=len(body.get("messages") or []))
                 before = dict(shield.counts)
                 out = (transform_anthropic if anth else transform_request)(body, shield)
                 rec["counts"] = {k: v - before.get(k, 0) for k, v in shield.counts.items() if v != before.get(k, 0)}
                 payload = json.dumps(out, ensure_ascii=False).encode("utf-8")
                 rec["out_bytes"] = len(payload)
-                if DUMP_SENT:                                     # аудит: ровно то, что уходит провайдеру
-                    with open(DUMP_SENT, "ab") as f:
+                if shields.opts.dump:                             # аудит: ровно то, что уходит провайдеру
+                    with open(shields.opts.dump, "ab") as f:
                         f.write(payload + b"\n")
-                mp, mpj = shield.maps()
+                mp, mpj = shield.maps(payload.decode("utf-8"))
                 status, _ctype, lines = upstream.post("/messages" if anth else "/chat/completions", payload)
             except Blocked as b:
                 safe = b.detail if re.fullmatch(r"[A-Za-zА-ЯЁ0-9_@:.,\- ]{0,80}", b.detail or "") else "?"   # в журнал только служебное
@@ -736,24 +747,36 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    rs = StreamRestorer(mp, mpj)
+                    rs, ev = StreamRestorer(mp, mpj), []
+
+                    def put(objs):
+                        for o in objs:
+                            self.wfile.write(("data: " + json.dumps(o, ensure_ascii=False) + "\n\n").encode("utf-8"))
+
+                    def emit(ev):                                 # событие SSE: строки до пустой, data может быть в нескольких
+                        if not ev:
+                            return
+                        other = [x for x in ev if not x.startswith("data:")]
+                        data = "\n".join(x[5:].lstrip() for x in ev if x.startswith("data:"))
+                        if data.strip() == "[DONE]":
+                            put(rs.flush())                       # хвост без finish_reason не теряем
+                            out_ev = "\n".join(other + ["data: [DONE]"])
+                        else:
+                            try:
+                                out_ev = "\n".join(other + ["data: " + json.dumps(rs.chunk(json.loads(data)), ensure_ascii=False)])
+                            except ValueError:
+                                out_ev = "\n".join(ev)
+                        self.wfile.write((out_ev + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
                     for raw in lines:
                         line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                        if not line:
-                            continue
-                        if line.startswith("data:") and line[5:].strip() == "[DONE]":
-                            for o in rs.flush():                  # хвост без finish_reason не теряем
-                                self.wfile.write(("data: " + json.dumps(o, ensure_ascii=False) + "\n\n").encode("utf-8"))
-                        elif line.startswith("data:"):
-                            try:
-                                obj = rs.chunk(json.loads(line[5:].strip()))
-                                line = "data: " + json.dumps(obj, ensure_ascii=False)
-                            except ValueError:
-                                pass
-                        self.wfile.write((line + "\n\n").encode("utf-8"))
-                        self.wfile.flush()
-                    for o in rs.flush():                          # поток оборвался без [DONE]
-                        self.wfile.write(("data: " + json.dumps(o, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        if line:
+                            ev.append(line)
+                        else:
+                            emit(ev)
+                            ev = []
+                    emit(ev)
+                    put(rs.flush())                               # поток оборвался без [DONE]
                     self.close_connection = True
                 else:
                     data = b"".join(lines)
@@ -794,15 +817,13 @@ def load_tokens(path: str) -> dict:
 
 
 def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: str = "127.0.0.1",
-                 tokens: dict | None = None, cert: str | None = None, key: str | None = None, allow_plain: bool = False,
-                 ner: str = "off", safe_words=()):
+                 tokens: dict | None = None, cert: str | None = None, key: str | None = None,
+                 ner: str = "off", safe_words=(), dump_sent: str | None = None):
     if host not in LOOPBACK:                                   # доступ по сети: только с личными токенами и шифрованием
         if not tokens:
             raise SystemExit("для доступа по сети нужны личные токены пользователей (--tokens файл.json)")
-        if not cert and not allow_plain:
-            raise SystemExit("для доступа по сети нужен TLS (--cert и --key): до фильтра запрос идёт с настоящими данными. "
-                             "Открытый HTTP в сети: только с --allow-plain-lan (риск принимает владелец)")
-    global ALLOWED_MODELS, SYSTEM_MODE, SECRETS_MODE
+        if not cert:
+            raise SystemExit("для доступа по сети нужен TLS (--cert и --key): до фильтра запрос идёт с настоящими данными")
     models = tuple(m.strip() for m in cfg.get("LLM_GATEWAY_MODELS", "").split(",") if m.strip())
     mode = cfg.get("LLM_GATEWAY_SYSTEM") or "keep"
     if mode not in ("keep", "to_user"):
@@ -815,9 +836,8 @@ def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: 
     up_url = urllib.parse.urlsplit(cfg["LLM_GATEWAY_UPSTREAM"])
     if up_url.scheme != "https" and not (up_url.scheme == "http" and up_url.hostname in LOOPBACK):
         raise SystemExit("LLM_GATEWAY_UPSTREAM: только https (ключ провайдера идёт в заголовке); http допустим лишь для 127.0.0.1")
-    ALLOWED_MODELS, SYSTEM_MODE, SECRETS_MODE = models, mode, secrets_mode
     d = dp.Dictionary.from_json(dict_path) if dict_path else None
-    shields = Shields(d, level, ner, safe_words)
+    shields = Shields(d, level, ner, safe_words, Opts(models, mode, secrets_mode, dump_sent))
     up = Upstream(cfg["LLM_GATEWAY_UPSTREAM"], cfg.get("LLM_GATEWAY_API_KEY", ""), cfg.get("LLM_GATEWAY_TRANSPORT", "auto"))
     srv = ThreadingHTTPServer((host, port), make_handler(shields, up, Auth(tokens, cfg.get("LLM_GATEWAY_TOKEN", ""))))
     srv.daemon_threads = True
@@ -840,7 +860,6 @@ def main(argv=None) -> int:
     ap.add_argument("--tokens", help="JSON {\"имя\": \"токен\"}: личные токены пользователей (у каждого своя карта замен)")
     ap.add_argument("--cert", help="сертификат TLS (PEM)")
     ap.add_argument("--key", help="закрытый ключ TLS (PEM)")
-    ap.add_argument("--allow-plain-lan", action="store_true", help="разрешить открытый HTTP в сети (не рекомендуется)")
     ap.add_argument("--new-token", metavar="ИМЯ", help="напечатать новый случайный токен для пользователя и выйти")
     ap.add_argument("--ner", default="off", choices=["off", "auto", "require"],
                     help="распознавание имён библиотекой natasha: по умолчанию off (auto может блокировать документы из-за остатков; лучше словарь)")
@@ -849,8 +868,6 @@ def main(argv=None) -> int:
     if a.new_token:
         print(json.dumps({a.new_token: secrets.token_urlsafe(24)}, ensure_ascii=False))
         return 0
-    global DUMP_SENT
-    DUMP_SENT = a.dump_sent
     cfg = load_cfg(a.env_file)
     if not cfg.get("LLM_GATEWAY_API_KEY"):
         print("нет LLM_GATEWAY_API_KEY (переменная окружения или --env-file)", file=sys.stderr)
@@ -858,10 +875,12 @@ def main(argv=None) -> int:
     port = a.port or int(cfg.get("LLM_GATEWAY_PORT") or 8787)
     tokens = load_tokens(a.tokens) if a.tokens else None
     safe = [l.strip() for l in Path(a.safe_words).read_text(encoding="utf-8-sig").splitlines() if l.strip() and not l.startswith("#")] if a.safe_words else []
-    srv, _ = build_server(cfg, port, a.level, a.dict_path or cfg.get("LLM_GATEWAY_DICT"), a.host, tokens, a.cert, a.key, a.allow_plain_lan, a.ner, safe)
+    srv, shields = build_server(cfg, port, a.level, a.dict_path or cfg.get("LLM_GATEWAY_DICT"), a.host, tokens, a.cert, a.key,
+                                a.ner, safe, a.dump_sent)
+    o = shields.opts
     scheme = "https" if a.cert else "http"
-    print(f"llm_gateway: {scheme}://{a.host}:{port}/v1  уровень={a.level} system={SYSTEM_MODE} секреты={SECRETS_MODE} пользователей={len(tokens or {}) or 'локальный режим'} "
-          f"модели={', '.join(ALLOWED_MODELS)}", file=sys.stderr)
+    print(f"llm_gateway: {scheme}://{a.host}:{port}/v1  уровень={a.level} system={o.system} секреты={o.secrets} пользователей={len(tokens or {}) or 'локальный режим'} "
+          f"модели={', '.join(o.models)}", file=sys.stderr)
     if not (a.dict_path or cfg.get("LLM_GATEWAY_DICT")):
         print("ВНИМАНИЕ: словарь имён и компаний не задан (--dict): отдельные имена и названия фильтр ловит только эвристикой.", file=sys.stderr)
     try:
