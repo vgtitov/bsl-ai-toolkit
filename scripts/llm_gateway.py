@@ -686,10 +686,12 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
         def do_GET(self):
             if self.path in ("/health", "/v1/health"):
                 return self._send(200, {"ok": True})
-            if self.path.rstrip("/") == "/v1/models":
+            if urllib.parse.urlsplit(self.path).path.rstrip("/") == "/v1/models":    # Claude Desktop шлёт ?limit=...
                 if self._auth() is None:
                     return
-                return self._send(200, {"object": "list", "data": [{"id": m, "object": "model"} for m in shields.opts.models]})
+                ms = shields.opts.models                 # поля и OpenAI (object), и Anthropic (type, display_name, has_more)
+                return self._send(200, {"object": "list", "has_more": False, "first_id": ms[0], "last_id": ms[-1],
+                                        "data": [{"id": m, "object": "model", "type": "model", "display_name": m} for m in ms]})
             self._send(404, {"error": {"message": "not allowed", "type": "blocked_path"}})
 
         def _read_body(self) -> bytes:

@@ -254,6 +254,10 @@ class ProxyTest(unittest.TestCase):
         req = urllib.request.Request(self.base + "/models", headers={"Authorization": "Bearer local"})
         ids = [m["id"] for m in json.loads(urllib.request.urlopen(req).read())["data"]]
         self.assertEqual(sorted(ids), sorted(self.shield.opts.models))
+        req = urllib.request.Request(self.base + "/models?limit=1000", headers={"x-api-key": "local"})   # вид запроса Anthropic
+        got = json.loads(urllib.request.urlopen(req).read())
+        self.assertEqual(got["data"][0]["type"], "model")
+        self.assertFalse(got["has_more"])
         self.assertEqual(self.up.requests, [])
 
     # ---------------- протокол Anthropic (Claude Code / Claude Desktop)
