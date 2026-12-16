@@ -116,7 +116,8 @@ class Shield:
             if w.endswith("ец"):
                 stems.add(w[:-2] + "ц")
         words = sorted(stems, key=len, reverse=True)
-        self.safe_rx = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in words) + r")\w*", re.UNICODE) if words else None
+        # окончание только кириллицей: «Продавец_<токен>» не должен целиком прятаться от детектора секретов
+        self.safe_rx = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in words) + r")[а-яё]*", re.UNICODE) if words else None
         self.session = dp.Session()
         self.secrets: dict = {}            # [СЕКРЕТ_N] -> значение; только в памяти шлюза
         self.lock = threading.Lock()
@@ -126,18 +127,21 @@ class Shield:
 
     def _protect(self, text: str):
         if not self.safe_rx:
-            return text, {}
+            return text, {}, ""
         table: dict = {}
+        tag = "gw"
+        while "{{" + tag in text:                  # заглушка не должна совпасть с текстом пользователя
+            tag += "x"
 
         def sub(m):
             orig = m.group(0)
             for s, o in table.items():
                 if o == orig:
                     return s
-            s = "{{" + _letters(len(table)) + "}}"
+            s = "{{" + tag + _letters(len(table)) + "}}"
             table[s] = orig
             return s
-        return self.safe_rx.sub(sub, text), table
+        return self.safe_rx.sub(sub, text), table, tag
 
     def _mask_secrets(self, text: str) -> str:
         """Секреты в метки [СЕКРЕТ_N] (значение остаётся в карте шлюза, в ответе возвращается). Места берёт из find_secrets
@@ -178,14 +182,16 @@ class Shield:
         if SECRETS_MODE == "mask":
             with self.lock:
                 text = self._mask_secrets(text)
-        protected, table = self._protect(text)
+        protected, table, tag = self._protect(text)
         with self.lock:
             res = dp.depersonalize(protected, level=self.level, kind="text", data_class="documents",
                                    dictionary=self.dictionary, session=self.session, ner=self.ner, timeout=60)
-        if res.ok and table:
-            res.clean = re.sub(r"\{\{[a-z]+\}\}", lambda m: table.get(m.group(0), m.group(0)), res.clean)
         if not res.ok:
             raise Blocked(res.reason or "blocked", ", ".join(str(x) for x in (res.leaks or [])[:10]))
+        if table:
+            res.clean = re.sub(r"\{\{" + tag + r"[a-z]+\}\}", lambda m: table.get(m.group(0), m.group(0)), res.clean)
+            if dp.find_secrets(res.clean, "text"):     # контроль окончательного текста: защищённые слова вернулись на место
+                raise Blocked("secret:после защищённых слов")
         if res.review:                       # предупреждение фильтра (напр. имена только эвристикой), не блок: в журнал
             self.warnings.update((res.report or {}).get("warnings") or [])
         for k, v in ((res.report or {}).get("counts") or {}).items():
@@ -234,6 +240,38 @@ class Auth:
         return "local"
 
 
+NUM_FIELDS = ("temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens", "seed", "presence_penalty",
+              "frequency_penalty", "n")
+BOOL_FIELDS = ("stream", "parallel_tool_calls")
+
+
+def _clean_strings(v, shield: "Shield", skip=("name", "type")):
+    """Каждая строка структуры через фильтр (описания инструментов, схемы, stop); имена и типы не трогаем."""
+    if isinstance(v, str):
+        return shield.clean(v)
+    if isinstance(v, list):
+        return [_clean_strings(x, shield, skip) for x in v]
+    if isinstance(v, dict):
+        return {k: x if k in skip and isinstance(x, str) else _clean_strings(x, shield, skip) for k, x in v.items()}
+    return v
+
+
+def _clean_params(out: dict, shield: "Shield") -> None:
+    """Всё, кроме model и messages, уходит провайдеру: числа и флаги проверяем по типу, остальное через фильтр."""
+    for k in list(out):
+        v = out[k]
+        if k in ("model", "messages"):
+            continue
+        if k in NUM_FIELDS:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise Blocked("bad_param", k)
+        elif k in BOOL_FIELDS:
+            if not isinstance(v, bool):
+                raise Blocked("bad_param", k)
+        else:
+            out[k] = _clean_strings(v, shield)
+
+
 def transform_request(body: dict, shield: Shield) -> dict:
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
         raise Blocked("bad_request", "нет messages")
@@ -244,6 +282,7 @@ def transform_request(body: dict, shield: Shield) -> dict:
     for t in body.get("tools") or []:
         if not isinstance(t, dict) or t.get("type") != "function":
             raise Blocked("builtin_tool_blocked", str((t or {}).get("type") if isinstance(t, dict) else t)[:40])
+    _clean_params(out, shield)
     msgs = []
     for m in body["messages"]:
         if not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool"):
@@ -267,8 +306,12 @@ def transform_request(body: dict, shield: Shield) -> dict:
             calls = []
             for tc in m["tool_calls"]:
                 fn = tc.get("function") or {}
-                calls.append({"id": tc.get("id"), "type": "function",
-                              "function": {"name": fn.get("name"), "arguments": shield.clean(fn.get("arguments") or "")}})
+                a = fn.get("arguments") or ""
+                try:                                   # JSON разбираем и чистим по значениям: синтаксис аргументов цел
+                    a = json.dumps(_clean_strings(json.loads(a), shield, skip=()), ensure_ascii=False)
+                except ValueError:
+                    a = shield.clean(a)
+                calls.append({"id": tc.get("id"), "type": "function", "function": {"name": fn.get("name"), "arguments": a}})
             nm["tool_calls"] = calls
         if m.get("tool_call_id"):
             nm["tool_call_id"] = m["tool_call_id"]
@@ -288,14 +331,6 @@ def transform_request(body: dict, shield: Shield) -> dict:
 # поле system («System message must be at the beginning»): для них LLM_GATEWAY_SYSTEM=to_user переносит его в начало
 # первого сообщения пользователя. Вставки role=system посреди диалога такие провайдеры тоже не принимают: всегда текстом.
 ANTH_FIELDS = ("model", "max_tokens", "messages", "tool_choice", "stream", "temperature", "top_p", "top_k", "stop_sequences")
-
-
-def _clean_json(v, shield: Shield):
-    s = shield.clean(json.dumps(v, ensure_ascii=False))
-    try:
-        return json.loads(s)
-    except ValueError:
-        raise Blocked("bad_tool_input") from None
 
 
 def _texts(blocks, where: str) -> list:
@@ -322,6 +357,7 @@ def transform_anthropic(body: dict, shield: Shield) -> dict:
         tools.append({k: t[k] for k in ("name", "description", "input_schema") if k in t})
     if tools:
         out["tools"] = tools
+    _clean_params(out, shield)
     msgs = []
     for m in body["messages"]:
         if not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "system"):
@@ -347,7 +383,7 @@ def transform_anthropic(body: dict, shield: Shield) -> dict:
                 continue                     # рассуждения модели назад не шлём: у совместимых провайдеров подпись пустая
             elif t == "tool_use":
                 nb.append({"type": "tool_use", "id": b.get("id"), "name": b.get("name"),
-                           "input": _clean_json(b.get("input") or {}, shield)})
+                           "input": _clean_strings(b.get("input") or {}, shield, skip=())})
             elif t == "tool_result":
                 r = {"type": "tool_result", "tool_use_id": b.get("tool_use_id"),
                      "content": [{"type": "text", "text": shield.clean(x)} for x in _texts(b.get("content"), "tool_result")]}
@@ -397,6 +433,8 @@ class AnthropicStreamRestorer:
 
     def event(self, obj: dict) -> list:
         t, idx = obj.get("type"), obj.get("index")
+        if t == "content_block_start" and isinstance(obj.get("content_block"), dict):   # начальное содержимое блока
+            restore_anthropic({"content": [obj["content_block"]]}, self.mp, self.mpj)
         if t == "content_block_delta":
             d = obj.get("delta") or {}
             f = self.FIELD.get(d.get("type"))
@@ -432,6 +470,20 @@ class StreamRestorer:
         emit, held = split_hold(buf)
         self.hold[key] = held
         return dp.restore(emit, self.mpj if args else self.mp)
+
+    def flush(self) -> list:
+        """Придержанные хвосты отдельными кусками (поток кончился без finish_reason)."""
+        out = []
+        for key, held in self.hold.items():
+            if not held:
+                continue
+            if key[1] == "tool":
+                d = {"tool_calls": [{"index": key[2], "function": {"arguments": dp.restore(held, self.mpj)}}]}
+            else:
+                d = {key[1]: dp.restore(held, self.mp)}
+            out.append({"choices": [{"index": key[0], "delta": d}]})
+        self.hold.clear()
+        return out
 
     def chunk(self, obj: dict) -> dict:
         for ch in obj.get("choices") or []:
@@ -595,13 +647,13 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                     if n == 0:
                         self.rfile.readline()
                         break
+                    if n < 0 or len(out) + n > MAX_BODY:          # размер проверяем до чтения
+                        raise Blocked("body_too_large")
                     out += self.rfile.read(n)
                     self.rfile.readline()
-                    if len(out) > MAX_BODY:
-                        raise Blocked("body_too_large")
                 return out
             n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_BODY:
+            if n < 0 or n > MAX_BODY:
                 raise Blocked("body_too_large")
             return self.rfile.read(n)
 
@@ -613,14 +665,20 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
             user = self._auth()
             if user is None:
                 return
-            if route == "/v1/messages/count_tokens":             # оценка на месте: провайдеру ничего не уходит
-                return self._send(200, {"input_tokens": len(self._read_body()) // 4})
+            if route == "/v1/messages/count_tokens":             # грубая оценка на месте (байты / 4): провайдеру ничего не уходит
+                try:
+                    return self._send(200, {"input_tokens": len(self._read_body()) // 4})
+                except (Blocked, ValueError) as e:
+                    return self._send(400, {"type": "error", "error": {"type": "bad_request", "message": type(e).__name__}})
             anth = route == "/v1/messages"
             shield = shields.get(user)
-            rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "user": user, "path": self.path}
+            rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "user": user, "path": route}   # без строки запроса
             try:
                 body = json.loads(self._read_body().decode("utf-8"))
-                rec.update(model=body.get("model"), stream=bool(body.get("stream")), msgs=len(body.get("messages") or []))
+                if not isinstance(body, dict):
+                    raise Blocked("bad_request")
+                rec.update(model=body.get("model") if body.get("model") in ALLOWED_MODELS else "other",
+                           stream=bool(body.get("stream")), msgs=len(body.get("messages") or []))
                 before = dict(shield.counts)
                 out = (transform_anthropic if anth else transform_request)(body, shield)
                 rec["counts"] = {k: v - before.get(k, 0) for k, v in shield.counts.items() if v != before.get(k, 0)}
@@ -632,7 +690,8 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                 mp, mpj = shield.maps()
                 status, _ctype, lines = upstream.post("/messages" if anth else "/chat/completions", payload)
             except Blocked as b:
-                rec.update(status="blocked", reason=b.reason, detail=b.detail)
+                safe = b.detail if re.fullmatch(r"[A-Za-zА-ЯЁ0-9_@:.,\- ]{0,80}", b.detail or "") else "?"   # в журнал только служебное
+                rec.update(status="blocked", reason=b.reason, detail=safe)
                 self._log(rec, t0)
                 return self._send(400, {"type": "error", "error": {"type": "pdn_blocked", "code": b.reason, "message":
                     f"Запрос не отправлен: защита ПДн остановила его ({b.reason}{': ' + b.detail if b.detail else ''}). "
@@ -682,7 +741,10 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                         line = raw.decode("utf-8", "replace").rstrip("\r\n")
                         if not line:
                             continue
-                        if line.startswith("data:") and line[5:].strip() != "[DONE]":
+                        if line.startswith("data:") and line[5:].strip() == "[DONE]":
+                            for o in rs.flush():                  # хвост без finish_reason не теряем
+                                self.wfile.write(("data: " + json.dumps(o, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        elif line.startswith("data:"):
                             try:
                                 obj = rs.chunk(json.loads(line[5:].strip()))
                                 line = "data: " + json.dumps(obj, ensure_ascii=False)
@@ -690,6 +752,8 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                                 pass
                         self.wfile.write((line + "\n\n").encode("utf-8"))
                         self.wfile.flush()
+                    for o in rs.flush():                          # поток оборвался без [DONE]
+                        self.wfile.write(("data: " + json.dumps(o, ensure_ascii=False) + "\n\n").encode("utf-8"))
                     self.close_connection = True
                 else:
                     data = b"".join(lines)
@@ -748,6 +812,9 @@ def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: 
         raise SystemExit(f"LLM_GATEWAY_SECRETS: block или mask, а не {secrets_mode!r}")
     if not cfg.get("LLM_GATEWAY_UPSTREAM") or not models:
         raise SystemExit("нужны LLM_GATEWAY_UPSTREAM (адрес API провайдера с /v1) и LLM_GATEWAY_MODELS (модели через запятую)")
+    up_url = urllib.parse.urlsplit(cfg["LLM_GATEWAY_UPSTREAM"])
+    if up_url.scheme != "https" and not (up_url.scheme == "http" and up_url.hostname in LOOPBACK):
+        raise SystemExit("LLM_GATEWAY_UPSTREAM: только https (ключ провайдера идёт в заголовке); http допустим лишь для 127.0.0.1")
     ALLOWED_MODELS, SYSTEM_MODE, SECRETS_MODE = models, mode, secrets_mode
     d = dp.Dictionary.from_json(dict_path) if dict_path else None
     shields = Shields(d, level, ner, safe_words)

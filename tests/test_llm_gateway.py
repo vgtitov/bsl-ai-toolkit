@@ -287,6 +287,69 @@ class ProxyTest(unittest.TestCase):
     GH = "gh" + "p_" + "Ab1" * 12
     CONF = "host=srv1\npassword=" + PW + "\ngithub: " + GH + "\nowner: " + PERSON
 
+    def test_tool_descriptions_stop_and_params_cleaned(self):
+        r = self.call({"model": "test-model", "messages": [{"role": "user", "content": "привет"}], "stop": [PERSON],
+                       "tools": [{"type": "function", "function": {"name": "find", "description": "звонить " + PERSON,
+                                                                    "parameters": {"type": "object", "properties": {
+                                                                        "q": {"type": "string", "description": "e-mail " + EMAIL}}}}}]})
+        self.assertEqual(r.status, 200)
+        sent = self.sent_text()
+        for v in (PERSON, EMAIL):
+            self.assertNotIn(v, sent)
+        self.assertEqual(self.up.requests[0]["tools"][0]["function"]["name"], "find")      # имя инструмента не тронуто
+        self.up.requests.clear()
+        r = self.anth([{"role": "user", "content": "привет"}], stop_sequences=[PHONE],
+                      tools=[{"name": "find", "description": "звонить " + PERSON, "input_schema": {"type": "object"}}])
+        self.assertEqual(r.status, 200)
+        for v in (PERSON, PHONE):
+            self.assertNotIn(v, self.sent_text())
+        self.up.requests.clear()
+        self.assertEqual(self.chat("привет", temperature="0.5 " + PERSON).code, 400)     # число не числом: не уходит
+        self.assertEqual(self.up.requests, [])
+
+    def test_secret_glued_to_safe_word_not_hidden(self):
+        r = self.chat("Продавец_" + self.GH)
+        self.assertEqual(r.code, 400)
+        self.assertEqual(self.up.requests, [])
+
+    def test_openai_tool_arguments_json_cleaned_by_value(self):
+        args = json.dumps({"q": PERSON + ' "в кавычках"\nстрока'}, ensure_ascii=False)
+        r = self.call({"model": "test-model", "messages": [
+            {"role": "user", "content": "найди"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "type": "function",
+                                                                   "function": {"name": "f", "arguments": args}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "ничего"}]})
+        self.assertEqual(r.status, 200)
+        sent_args = [m for m in self.up.requests[0]["messages"] if m.get("tool_calls")][0]["tool_calls"][0]["function"]["arguments"]
+        self.assertNotIn(PERSON, sent_args)
+        self.assertIn("в кавычках", json.loads(sent_args)["q"])                         # JSON цел
+
+    def test_stream_tail_kept_without_finish_reason(self):
+        mp = {"[ЧЕЛОВЕК_1]": PERSON}
+        rs = hp.StreamRestorer(mp, mp)
+        first = rs.chunk({"choices": [{"index": 0, "delta": {"content": "имя [ЧЕЛ"}}]})["choices"][0]["delta"]["content"]
+        rest = rs.chunk({"choices": [{"index": 0, "delta": {"content": "ОВЕК_1]"}}]})["choices"][0]["delta"]["content"]
+        self.assertEqual(first + rest, "имя " + PERSON)
+        rs.chunk({"choices": [{"index": 0, "delta": {"content": "и [ЧЕЛ"}}]})
+        tail = rs.flush()
+        self.assertEqual(tail[0]["choices"][0]["delta"]["content"], "[ЧЕЛ")             # хвост не потерян
+        self.assertEqual(rs.flush(), [])
+
+    def test_upstream_must_be_https(self):
+        cfg = {"LLM_GATEWAY_API_KEY": KEY, "LLM_GATEWAY_MODELS": "m", "LLM_GATEWAY_UPSTREAM": "http://provider.example/v1"}
+        with self.assertRaises(SystemExit):
+            hp.build_server(cfg, 0, "standard", None)
+
+    def test_bad_content_length_rejected(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)
+        c.putrequest("POST", "/v1/chat/completions")
+        c.putheader("Content-Length", "-1")
+        c.putheader("Authorization", "Bearer local")
+        c.endheaders()
+        self.assertEqual(c.getresponse().status, 400)
+        self.assertEqual(self.up.requests, [])
+
     def test_secret_blocks_by_default(self):
         r = self.chat(self.CONF)
         self.assertEqual(r.code, 400)
