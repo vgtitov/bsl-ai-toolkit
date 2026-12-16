@@ -370,6 +370,69 @@ class ProxyTest(unittest.TestCase):
         self.assertIn("Иванович", out)                               # метка из многострочного события раскрыта
         self.assertIn("data: [DONE]", out)
 
+    def test_pd_in_keys_and_ids_blocked(self):
+        tc = lambda i, args: {"model": "test-model", "messages": [            # noqa: E731
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": i, "type": "function", "function": {"name": "f", "arguments": args}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"}]}
+        self.assertEqual(self.call(tc("c1", json.dumps({EMAIL: 1}))).code, 400)          # e-mail в ключе аргументов
+        self.assertEqual(self.call(tc({"who": PERSON}, "{}")).code, 400)                  # объект вместо id
+        self.assertEqual(self.call(tc(EMAIL, "{}")).code, 400)                            # e-mail вместо id
+        r = self.anth([{"role": "user", "content": "x"}],
+                      tools=[{"name": "f", "description": "d", "input_schema": {"type": "object", "properties": {EMAIL: {"type": "string"}}}}])
+        self.assertEqual(r.status, 400)
+        r = self.call({"model": "test-model", "messages": [{"role": "user", "content": "x"}],
+                       "response_format": {"type": "json_schema", "json_schema": {"name": PERSON, "schema": {"type": "object"}}}})
+        self.assertEqual(r.status, 200)                                                    # name не идентификатор: чистится
+        self.assertEqual(self.up.requests and PERSON in self.sent_text(), False)
+        self.up.requests.clear()
+        self.assertEqual(self.call(tc("call_1", json.dumps({"path": "a.txt"}))).status, 200)   # обычные ключи и id проходят
+
+    def test_rejected_model_name_not_logged(self):
+        self.assertEqual(self.chat("x", model=EMAIL).code, 400)
+        log = (hp.LOG_DIR / "gateway.log").read_text(encoding="utf-8")
+        self.assertNotIn(EMAIL, log)
+
+    def test_mask_note_examples_not_restored(self):
+        sh = hp.Shield(opts=hp.Opts(("m",)))
+        sh.clean("Клиент " + PERSON)                                   # прошлый запрос: метка [ЧЕЛОВЕК_1] занята
+        label = next(k for k, v in sh.session.mapping().items() if v == PERSON)
+        self.assertIn(label, hp.MASK_NOTE)                             # тот же вид, что в примере подсказки
+        payload = json.dumps({"messages": [{"role": "system", "content": hp.MASK_NOTE}, {"role": "user", "content": "привет"}]},
+                             ensure_ascii=False).replace(hp.MASK_NOTE_J, "")
+        self.assertNotIn(label, sh.maps(payload)[0])
+
+    def test_upstream_redirect_not_followed(self):
+        hits = []
+
+        class Redir(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                hits.append(self.headers.get("Authorization"))
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        try:
+            st, _, body = hp.Upstream(f"http://127.0.0.1:{up.server_address[1]}", KEY, "urllib").post("/chat/completions", b"{}")
+            list(body)
+        finally:
+            up.shutdown()
+        self.assertEqual(st, 302)
+        self.assertEqual(len(hits), 1)                                 # второй запрос с ключом никуда не ушёл
+
+    def test_anthropic_label_split_between_block_start_and_delta(self):
+        mp = {"[ЧЕЛОВЕК_1]": PERSON}
+        rs = hp.AnthropicStreamRestorer(mp, mp)
+        start = rs.event({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Имя [ЧЕЛ"}})
+        delta = rs.event({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ОВЕК_1]."}})
+        self.assertEqual(start[0]["content_block"]["text"] + delta[0]["delta"]["text"], "Имя " + PERSON + ".")
+
     def test_upstream_must_be_https(self):
         cfg = {"LLM_GATEWAY_API_KEY": KEY, "LLM_GATEWAY_MODELS": "m", "LLM_GATEWAY_UPSTREAM": "http://provider.example/v1"}
         with self.assertRaises(SystemExit):

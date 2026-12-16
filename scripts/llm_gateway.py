@@ -94,6 +94,8 @@ MASK_NOTE = ("Важно: в данных встречаются метки ви
              "Это не ошибка. Не придумывай и не подставляй настоящие имена: в ответе пиши метки дословно, "
              "как они стоят в данных (например, «[ОРГ_3] — 69 320»). Разные метки — разные лица.")
 
+MASK_NOTE_J = json.dumps(MASK_NOTE, ensure_ascii=False)[1:-1]     # как подсказка выглядит в отправленном JSON
+
 SAFE_DEFAULT = ("Покупатель", "Поставщик", "Заказчик", "Исполнитель", "Подрядчик", "Арендатор", "Арендодатель", "Продавец",
                 "Лизингополучатель", "Лизингодатель", "Субподрядчик", "Генподрядчик", "Принципал", "Агент")
 
@@ -256,14 +258,36 @@ NUM_FIELDS = ("temperature", "top_p", "top_k", "max_tokens", "max_completion_tok
 BOOL_FIELDS = ("stream", "parallel_tool_calls")
 
 
+IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$.:\-]{0,127}")     # идентификатор: не несёт e-mail, телефон, ФИО
+
+
+def _check_id(v, what: str):
+    """id вызова и имя инструмента уходят как есть: только идентификатор, иначе запрос не уходит."""
+    if v is None:
+        return None
+    if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_$.:\-]{1,128}", v):   # id провайдера бывает и с цифры
+        raise Blocked("bad_" + what)
+    return v
+
+
+def _clean_key(k, shield: "Shield"):
+    if not isinstance(k, str) or IDENT.fullmatch(k):
+        return k
+    if shield.clean(k) != k:                      # ключ менять нельзя (сломает схему или аргументы): не отправляем
+        raise Blocked("pdn_in_key")
+    return k
+
+
 def _clean_strings(v, shield: "Shield", skip=("name", "type")):
-    """Каждая строка структуры через фильтр (описания инструментов, схемы, stop); имена и типы не трогаем."""
+    """Каждая строка и ключ структуры через фильтр (описания инструментов, схемы, stop).
+    skip: значения-идентификаторы (имя, тип) уходят как есть, только если это идентификатор."""
     if isinstance(v, str):
         return shield.clean(v)
     if isinstance(v, list):
         return [_clean_strings(x, shield, skip) for x in v]
     if isinstance(v, dict):
-        return {k: x if k in skip and isinstance(x, str) else _clean_strings(x, shield, skip) for k, x in v.items()}
+        return {_clean_key(k, shield): x if k in skip and isinstance(x, str) and IDENT.fullmatch(x)
+                else _clean_strings(x, shield, skip) for k, x in v.items()}
     return v
 
 
@@ -288,7 +312,7 @@ def transform_request(body: dict, shield: Shield) -> dict:
         raise Blocked("bad_request", "нет messages")
     model = body.get("model")
     if model not in shield.opts.models:
-        raise Blocked("model_not_allowed", str(model)[:60])
+        raise Blocked("model_not_allowed")          # имя модели в журнал не пишем: в поле может быть что угодно
     out = {k: body[k] for k in ALLOWED_FIELDS if k in body}
     for t in body.get("tools") or []:
         if not isinstance(t, dict) or t.get("type") != "function":
@@ -322,10 +346,11 @@ def transform_request(body: dict, shield: Shield) -> dict:
                     a = json.dumps(_clean_strings(json.loads(a), shield, skip=()), ensure_ascii=False)
                 except ValueError:
                     a = shield.clean(a)
-                calls.append({"id": tc.get("id"), "type": "function", "function": {"name": fn.get("name"), "arguments": a}})
+                calls.append({"id": _check_id(tc.get("id"), "tool_id"), "type": "function",
+                              "function": {"name": _check_id(fn.get("name"), "tool_name"), "arguments": a}})
             nm["tool_calls"] = calls
         if m.get("tool_call_id"):
-            nm["tool_call_id"] = m["tool_call_id"]
+            nm["tool_call_id"] = _check_id(m["tool_call_id"], "tool_id")
         msgs.append(nm)
     if any(re.search(r"\[[А-ЯЁA-Z_]+_\d+\]", json.dumps(m, ensure_ascii=False)) for m in msgs):
         for m in msgs:
@@ -359,7 +384,7 @@ def transform_anthropic(body: dict, shield: Shield) -> dict:
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
         raise Blocked("bad_request", "нет messages")
     if body.get("model") not in shield.opts.models:
-        raise Blocked("model_not_allowed", str(body.get("model"))[:60])
+        raise Blocked("model_not_allowed")
     out = {k: body[k] for k in ANTH_FIELDS if k in body}
     tools = []
     for t in body.get("tools") or []:
@@ -393,10 +418,10 @@ def transform_anthropic(body: dict, shield: Shield) -> dict:
             elif t in ("thinking", "redacted_thinking"):
                 continue                     # рассуждения модели назад не шлём: у совместимых провайдеров подпись пустая
             elif t == "tool_use":
-                nb.append({"type": "tool_use", "id": b.get("id"), "name": b.get("name"),
+                nb.append({"type": "tool_use", "id": _check_id(b.get("id"), "tool_id"), "name": _check_id(b.get("name"), "tool_name"),
                            "input": _clean_strings(b.get("input") or {}, shield, skip=())})
             elif t == "tool_result":
-                r = {"type": "tool_result", "tool_use_id": b.get("tool_use_id"),
+                r = {"type": "tool_result", "tool_use_id": _check_id(b.get("tool_use_id"), "tool_id"),
                      "content": [{"type": "text", "text": shield.clean(x)} for x in _texts(b.get("content"), "tool_result")]}
                 if b.get("is_error"):
                     r["is_error"] = True
@@ -445,7 +470,14 @@ class AnthropicStreamRestorer:
     def event(self, obj: dict) -> list:
         t, idx = obj.get("type"), obj.get("index")
         if t == "content_block_start" and isinstance(obj.get("content_block"), dict):   # начальное содержимое блока
-            restore_anthropic({"content": [obj["content_block"]]}, self.mp, self.mpj)
+            cb = obj["content_block"]
+            for f, dtype in (("text", "text_delta"), ("thinking", "thinking_delta")):
+                if isinstance(cb.get(f), str) and cb[f]:          # хвост-метка продолжится в дельтах: через тот же буфер
+                    emit, held = split_hold(cb[f])
+                    self.hold[idx] = (dtype, held)
+                    cb[f] = dp.restore(emit, self.mp)
+            if cb.get("type") == "tool_use" and "input" in cb:
+                restore_anthropic({"content": [cb]}, self.mp, self.mpj)
         if t == "content_block_delta":
             d = obj.get("delta") or {}
             f = self.FIELD.get(d.get("type"))
@@ -545,6 +577,14 @@ def restore_response(obj: dict, mp: dict, mpj: dict) -> dict:
 
 # ------------------------------------------------------------------ канал к провайдеру
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None                                   # 3xx возвращается как ошибка, запрос никуда не уходит
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirectHandler)
+
+
 class Upstream:
     def __init__(self, base: str, key: str, transport: str = "auto"):
         self.base, self.key, self.transport = base.rstrip("/"), key, transport
@@ -567,7 +607,7 @@ class Upstream:
         req = urllib.request.Request(self.base + path, data=payload, method="POST",
                                      headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
         try:
-            r = urllib.request.urlopen(req, timeout=600)
+            r = _NO_REDIRECT.open(req, timeout=600)       # переадресацию не исполняем: ключ ушёл бы на чужой адрес
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", "application/json"), iter(e.read().splitlines(True))
         return r.status, r.headers.get("Content-Type", ""), iter(r.readline, b"")
@@ -698,10 +738,11 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                 if shields.opts.dump:                             # аудит: ровно то, что уходит провайдеру
                     with open(shields.opts.dump, "ab") as f:
                         f.write(payload + b"\n")
-                mp, mpj = shield.maps(payload.decode("utf-8"))
+                mp, mpj = shield.maps(payload.decode("utf-8").replace(MASK_NOTE_J, ""))   # метки-примеры подсказки не в счёт
                 status, _ctype, lines = upstream.post("/messages" if anth else "/chat/completions", payload)
             except Blocked as b:
-                safe = b.detail if re.fullmatch(r"[A-Za-zА-ЯЁ0-9_@:.,\- ]{0,80}", b.detail or "") else "?"   # в журнал только служебное
+                safe = b.detail if all(IDENT.fullmatch(x) or re.fullmatch(r"[А-ЯЁ_: ]{1,40}", x)      # только коды и виды данных
+                                       for x in (b.detail or "").split(", ") if x) and len(b.detail or "") <= 80 else "?"
                 rec.update(status="blocked", reason=b.reason, detail=safe)
                 self._log(rec, t0)
                 return self._send(400, {"type": "error", "error": {"type": "pdn_blocked", "code": b.reason, "message":
