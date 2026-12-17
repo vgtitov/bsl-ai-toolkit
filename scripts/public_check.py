@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -76,13 +77,45 @@ def self_test() -> None:
     print("self-test ok")
 
 
+class _JsonParser(argparse.ArgumentParser):
+    """Keep usage diagnostics and argument values out of the report."""
+
+    def error(self, message: str) -> None:
+        raise ValueError("usage")
+
+
+def _json_report(found: list[tuple[int, str]], loaded: bool, error: str | None = None) -> int:
+    """Emit one machine report; clean does not replace manual review."""
+    print(json.dumps({
+        "schema_version": 1,
+        "check": "public",
+        "status": "error" if error else "findings" if found else "clean",
+        "findings": [{"line": n, "kind": kind} for n, kind in found],
+        "stoplist_loaded": loaded,
+        "error": error,
+    }))
+    return 2 if error else 1 if found else 0
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    argv = sys.argv[1:] if argv is None else argv
+    # python scripts/public_check.py --json FILE [--stoplist PATH | --allow-no-stoplist]
+    machine = bool(argv and argv[0] == "--json")
+    parser = _JsonParser if machine else argparse.ArgumentParser
+    ap = parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, add_help=not machine)
     ap.add_argument("file", nargs="?", help="файл или - для stdin")
     ap.add_argument("--stoplist")
     ap.add_argument("--allow-no-stoplist", action="store_true", help="разрешить запуск без стоп-листа (имена организаций и людей не проверяются)")
     ap.add_argument("--self-test", action="store_true")
-    a = ap.parse_args(argv)
+    if machine:
+        try:
+            a = ap.parse_args(argv[1:])
+        except ValueError:
+            return _json_report([], False, "usage")
+        if a.self_test or not a.file:
+            return _json_report([], False, "usage")
+    else:
+        a = ap.parse_args(argv)
     if a.self_test:
         self_test()
         return 0
@@ -91,14 +124,22 @@ def main(argv=None) -> int:
     try:
         text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8")
         stop = load_stoplist(a.stoplist)
-    except OSError as e:
+    except (OSError, UnicodeError, re.error, RuntimeError, OverflowError) as e:
+        if machine:
+            return _json_report([], False, "input")
+        if not isinstance(e, OSError):
+            raise
         print(f"ошибка: {e}", file=sys.stderr)
         return 2
     if not stop and not a.allow_no_stoplist:
+        if machine:
+            return _json_report([], False, "stoplist_required")
         print("стоп-лист не задан (--stoplist или PUBLIC_STOPLIST): имена организаций и людей скрипт не ищет, публикацию не разрешаю. "
               "Без списка проверяйте глазами и запускайте с --allow-no-stoplist.", file=sys.stderr)
         return 2
     found = check(text, stop)
+    if machine:
+        return _json_report(found, bool(stop))
     for n, kind in found:
         print(f"строка {n}: {kind}")
     print(CHECKLIST)
