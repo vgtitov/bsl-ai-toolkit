@@ -1,0 +1,19 @@
+# Необязательный пример для одной ячейки. Встроенный запрет работает без файла.
+# Другие лимиты храните в репозитории команды. Не указывайте адреса и секреты.
+version = 1
+kind = "production"
+installation = ""
+environment = ""
+database = ""
+operation = "read"  # read | write
+window = "inside"   # inside | outside
+
+[limits]
+batch_objects = 0
+batch_rows = 0
+batch_seconds = 0
+run_objects = 0
+run_rows = 0
+run_seconds = 0
+interval_seconds = 0
+concurrency = 0
