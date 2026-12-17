@@ -12,9 +12,11 @@
 Тип определяется по названию (ключевые слова ниже). Элемент без типа идёт в «Прочее»: если Прочее больше трети,
 нужно дать названиям понятный тип, а не группировать.
 CLI: python scripts/structure_check.py "Название раздела" "Страница 1" "Страница 2" ...  или  --stdin (по строке на элемент).
+Начальный флаг --json выводит один JSON-объект вместо текстового отчёта.
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 
@@ -74,9 +76,13 @@ def report(res: dict) -> str:
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    as_json = bool(args and args[0] == "--json")
+    if as_json:
+        args = args[1:]
     if args and args[0] == "--stdin":
         names = [ln.strip() for ln in sys.stdin if ln.strip()]
         section = args[1] if len(args) > 1 else "раздел"
     else:
         section, names = (args[0] if args else "раздел"), args[1:]
-    print(report(analyze(section, names)))
+    result = analyze(section, names)
+    print(json.dumps(result) if as_json else report(result))
