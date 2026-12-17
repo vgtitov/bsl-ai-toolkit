@@ -92,3 +92,72 @@ def test_publish_structure_hint_only_for_mixed_big_section(monkeypatch, tmp_path
     _fake_conf(monkeypatch, [], ["Постановка 1", "Постановка 2", "План"])
     atlassian.conf_publish(str(f), "99", None, False)
     assert "СТРУКТУРА" not in capsys.readouterr().out
+
+
+def test_md_images_line_becomes_attachments():
+    md = "текст ![не картинка](a.png) в абзаце\n![Сегодня](img/01.png) ![Календарь](02.png)\n![веб](https://e.x/p.png)\n"
+    out = atlassian.md_to_storage(md)
+    assert '<ac:image ac:width="320" ac:alt="Сегодня"><ri:attachment ri:filename="01.png"/></ac:image>' in out
+    assert '<ri:attachment ri:filename="02.png"/>' in out
+    assert '<ri:url ri:value="https://e.x/p.png"/>' in out
+    assert "ac:image" not in out.split("</p>")[0]  # картинка внутри текста — не трогаем
+    assert atlassian.md_images(md) == ["img/01.png", "02.png"]
+
+
+def test_publish_uploads_images_and_refuses_missing(monkeypatch, tmp_path, capsys):
+    import pytest
+    _fake_conf(monkeypatch, [], [])
+    up = []
+    monkeypatch.setattr(atlassian, "_upload", lambda pid, p: up.append((pid, os.path.basename(p))) or "added")
+    (tmp_path / "s.png").write_bytes(b"png")
+    f = tmp_path / "p.md"
+    f.write_text("# Страница\n![Снимок](s.png)\n", encoding="utf-8")
+    atlassian.conf_publish(str(f), "99", None, False)
+    assert up == [("7", "s.png")]
+    f.write_text("# Страница\n![Нет](none.png)\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        atlassian.conf_publish(str(f), "99", None, False)
+    assert len(up) == 1  # без файла страница не публикуется
+
+
+def test_publish_existing_page_uploads_before_text(monkeypatch, tmp_path):
+    import pytest
+    order = []
+    def req(kind, path, payload=None, method=None):
+        if "expand=space" in path:
+            return {"space": {"key": "SP"}}
+        if "title+%3D" in path:
+            return {"results": [{"id": "5"}]}
+        if "expand=version" in path:
+            return {"version": {"number": 1}}
+        if method == "PUT":
+            order.append("text")
+        return {"results": []}
+    monkeypatch.setattr(atlassian, "_req", req)
+    monkeypatch.setattr(atlassian, "conf_page_id", lambda ref: "99")
+    def boom(pid, p):
+        order.append("file")
+        raise OSError("413")
+    monkeypatch.setattr(atlassian, "_upload", boom)
+    (tmp_path / "s.png").write_bytes(b"png")
+    f = tmp_path / "p.md"
+    f.write_text("# Страница\n![Снимок](s.png)\n", encoding="utf-8")
+    with pytest.raises(OSError):
+        atlassian.conf_publish(str(f), "99", None, False, linkify=False)
+    assert order == ["file"]  # загрузка упала — текст страницы не тронут
+
+
+def test_md_blockquote_lines_one_block():
+    out = atlassian.md_to_storage("> первая `{x}`\n> вторая\n\nабзац")
+    assert out == "<blockquote><p>первая <code>{x}</code><br/>вторая</p></blockquote><p>абзац</p>"
+
+
+def test_md_toc_links_to_anchors_above_headings():
+    out = atlassian.md_to_storage("# T\n\n[TOC]\n\n## Один **жирно**\n\nа\n\n### Под\n\n## Два")
+    link = '<ac:link ac:anchor="toc-{}"><ac:plain-text-link-body><![CDATA[{}]]></ac:plain-text-link-body></ac:link>'
+    anchor = '<p><ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">toc-{}</ac:parameter></ac:structured-macro></p>'
+    assert out.startswith("<ul><li>" + link.format(1, "Один жирно") + "<ul><li>" + link.format(2, "Под")
+                          + "</li></ul></li><li>" + link.format(3, "Два") + "</li></ul>")
+    assert anchor.format(1) + "<h2>Один <strong>жирно</strong></h2>" in out
+    assert anchor.format(2) + "<h3>Под</h3>" in out
+    assert "anchor" not in atlassian.md_to_storage("## Без оглавления")  # без [TOC] меток нет
