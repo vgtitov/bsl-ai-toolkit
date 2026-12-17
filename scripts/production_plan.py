@@ -10,6 +10,9 @@ METRICS = ("objects", "rows", "seconds")
 LIMITS = {f"{scope}_{name}" for scope in ("batch", "run") for name in METRICS}
 LIMITS.update({"interval_seconds", "concurrency"})
 
+# One closed default for read/write, both inside and outside operating hours.
+BUILTIN_DENY = {"status": "no_plan", "authorized": False, "limits": None, "default_quota": 0}
+
 
 def propose(target: list[str], policy: dict) -> dict[str, int] | None:
     """Compare independently supplied labels, not live connection identities."""
@@ -40,9 +43,13 @@ def propose(target: list[str], policy: dict) -> dict[str, int] | None:
 def main() -> int:
     """Return a proposal or a fixed response without target or policy details."""
     try:
-        limits = (
-            None if sys.stdin.isatty() else propose(sys.argv[1:], tomllib.load(sys.stdin.buffer))
-        )
+        policy = {}
+        if len(sys.argv) > 1 and sys.stdin is not None and not sys.stdin.isatty():
+            policy = tomllib.load(sys.stdin.buffer)
+        if not policy:
+            print(json.dumps(BUILTIN_DENY))
+            return 2
+        limits = propose(sys.argv[1:], policy)
     except (ValueError, OSError, RecursionError, OverflowError):
         limits = None
     print(

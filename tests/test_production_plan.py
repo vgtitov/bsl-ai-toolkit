@@ -1,6 +1,7 @@
 """Synthetic policies only. Exercise the same offline CLI as the skill."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -31,11 +32,19 @@ def policy(target: list[str], limits: dict) -> str:
     return header + "\n[limits]\n" + "\n".join(f"{k} = {json.dumps(v)}" for k, v in limits.items())
 
 
-def check(target: list[str], text: str, expected: dict | None = None) -> None:
+def check(
+    target: list[str],
+    text: str | None,
+    expected: dict | None = None,
+    *,
+    builtin: bool = False,
+    stdin: int | None = None,
+) -> None:
     """Check the entire response, including absence of echoed inputs."""
     proc = subprocess.run(
         [sys.executable, "-I", str(SCRIPT), *target],
         input=text,
+        stdin=stdin,
         capture_output=True,
         encoding="utf-8",
         timeout=10,
@@ -43,11 +52,15 @@ def check(target: list[str], text: str, expected: dict | None = None) -> None:
     )
     assert not proc.stderr
     assert proc.returncode == (2 if expected is None else 0)
-    assert json.loads(proc.stdout) == {
+    result = json.loads(proc.stdout)
+    assert result == {
         "status": "no_plan" if expected is None else "proposal_only",
         "authorized": False,
         "limits": expected,
+        **({"default_quota": 0} if builtin else {}),
     }
+    if builtin:
+        assert type(result["default_quota"]) is int
 
 
 @pytest.mark.parametrize("operation", ["read", "write"])
@@ -57,7 +70,22 @@ def test_local_limits_are_proposals_only(operation: str, window: str) -> None:
     for size in (1, 2):
         limits = dict(LIMITS, batch_objects=size)
         check(target, policy(target, limits), limits)
-    check(target, "")
+    check(target, "", builtin=True)
+
+
+def test_no_arguments_use_builtin_even_with_unrelated_stdin() -> None:
+    check([], None, stdin=subprocess.DEVNULL, builtin=True)
+    check([], policy(TARGET, LIMITS), builtin=True)
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a terminal pair")
+def test_terminal_does_not_prompt_for_policy() -> None:
+    master, terminal = os.openpty()
+    try:
+        check(TARGET, None, stdin=terminal, builtin=True)
+    finally:
+        os.close(terminal)
+        os.close(master)
 
 
 def test_wrong_target_or_cell() -> None:
@@ -66,7 +94,7 @@ def test_wrong_target_or_cell() -> None:
         target = TARGET.copy()
         target[index] = value
         check(target, policy(TARGET, LIMITS))
-    check([], policy(TARGET, LIMITS))
+    check(TARGET[:-1], policy(TARGET, LIMITS))
 
 
 def test_template_needs_local_values() -> None:
