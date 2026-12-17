@@ -255,13 +255,38 @@ def _image(alt: str, src: str) -> str:
     return f'<ac:image ac:width="{IMG_WIDTH}" ac:alt="{_html.escape(alt, quote=True)}">{ref}</ac:image>'
 
 
+def _anchor(name: str) -> str:
+    return f'<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">{name}</ac:parameter></ac:structured-macro>'
+
+
+def _toc(lines: list[str]) -> str:
+    """Оглавление из заголовков ## и ### (### — вложенным списком); метки toc-N ставит md_to_storage над заголовками."""
+    heads = [(3 if x.startswith("### ") else 2, x.split(" ", 1)[1].strip()) for x in lines if x.startswith(("## ", "### "))]
+    out, open3 = ["<ul>"], False
+    for n, (lvl, text) in enumerate(heads, 1):
+        plain = re.sub(r"[*`]", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text))
+        link = (f'<ac:link ac:anchor="toc-{n}"><ac:plain-text-link-body><![CDATA[{plain}]]>'
+                f'</ac:plain-text-link-body></ac:link>')
+        if lvl == 3 and not open3:
+            out[-1] = out[-1].removesuffix("</li>")
+            out.append("<ul>"); open3 = True
+        elif lvl == 2 and open3:
+            out.append("</ul></li>"); open3 = False
+        out.append(f"<li>{link}</li>")
+    if open3:
+        out.append("</ul></li>")
+    out.append("</ul>")
+    return "".join(out)
+
+
 def md_to_storage(md: str) -> str:
     """Простой markdown → Confluence storage XHTML: ##/###, **bold**, `код`,
-    [ссылки](url), - и 1. списки, | таблицы, > цитаты, абзацы. `# титул` пропускается.
+    [ссылки](url), [TOC] — оглавление, - и 1. списки, | таблицы, > цитаты, абзацы. `# титул` пропускается.
     Строка только из картинок `![подпись](файл.png)` — картинки в ряд: локальный файл — вложение страницы
     (грузит conf publish), http(s) — внешний адрес."""
     lines = md.splitlines()
     out, i = [], 0
+    toc, n_h = any(x.strip() == "[TOC]" for x in lines), 0
     while i < len(lines):
         ln = lines[i]
         if not ln.strip():
@@ -270,12 +295,17 @@ def md_to_storage(md: str) -> str:
         if ln.startswith("# "):
             i += 1
             continue
-        if ln.startswith("### "):
-            out.append(f"<h3>{_inline(ln[4:].strip())}</h3>")
+        if ln.strip() == "[TOC]":  # оглавление: ссылки на метки над заголовками ## и ### (не макрос toc —
+            # тот ведёт ровно на заголовок, и его закрывает закреплённая шапка Confluence)
+            out.append(_toc(lines))
             i += 1
             continue
-        if ln.startswith("## "):
-            out.append(f"<h2>{_inline(ln[3:].strip())}</h2>")
+        if ln.startswith("### ") or ln.startswith("## "):
+            lvl = 3 if ln.startswith("### ") else 2
+            if toc:  # метка — отдельной строкой над заголовком: по ссылке заголовок встаёт ниже шапки
+                n_h += 1
+                out.append(f'<p>{_anchor(f"toc-{n_h}")}</p>')
+            out.append(f"<h{lvl}>{_inline(ln[lvl + 1:].strip())}</h{lvl}>")
             i += 1
             continue
         if ln.strip().startswith("|"):

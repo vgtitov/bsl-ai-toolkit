@@ -150,3 +150,14 @@ def test_publish_existing_page_uploads_before_text(monkeypatch, tmp_path):
 def test_md_blockquote_lines_one_block():
     out = atlassian.md_to_storage("> первая `{x}`\n> вторая\n\nабзац")
     assert out == "<blockquote><p>первая <code>{x}</code><br/>вторая</p></blockquote><p>абзац</p>"
+
+
+def test_md_toc_links_to_anchors_above_headings():
+    out = atlassian.md_to_storage("# T\n\n[TOC]\n\n## Один **жирно**\n\nа\n\n### Под\n\n## Два")
+    link = '<ac:link ac:anchor="toc-{}"><ac:plain-text-link-body><![CDATA[{}]]></ac:plain-text-link-body></ac:link>'
+    anchor = '<p><ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">toc-{}</ac:parameter></ac:structured-macro></p>'
+    assert out.startswith("<ul><li>" + link.format(1, "Один жирно") + "<ul><li>" + link.format(2, "Под")
+                          + "</li></ul></li><li>" + link.format(3, "Два") + "</li></ul>")
+    assert anchor.format(1) + "<h2>Один <strong>жирно</strong></h2>" in out
+    assert anchor.format(2) + "<h3>Под</h3>" in out
+    assert "anchor" not in atlassian.md_to_storage("## Без оглавления")  # без [TOC] меток нет
