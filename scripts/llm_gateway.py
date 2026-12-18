@@ -55,8 +55,9 @@ import depersonalize as dp
 class Opts:
     """Настройки одного шлюза (build_server): у каждого экземпляра свои, без глобальных переменных."""
 
-    def __init__(self, models=(), system: str = "keep", secrets: str = "block", dump: str | None = None):
+    def __init__(self, models=(), system: str = "keep", secrets: str = "block", dump: str | None = None, audit=None):
         self.models, self.system, self.secrets, self.dump = tuple(models), system, secrets, dump
+        self.audit = audit                 # audit(rec, payload, mp): свой журнал до отправки; исключение = запрос не уходит
 
 
 ALLOWED_FIELDS = ("model", "messages", "stream", "stream_options", "temperature", "top_p", "max_tokens",
@@ -743,6 +744,8 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                     with open(shields.opts.dump, "ab") as f:
                         f.write(payload + b"\n")
                 mp, mpj = shield.maps(payload.decode("utf-8").replace(MASK_NOTE_J, ""))   # метки-примеры подсказки не в счёт
+                if shields.opts.audit:                            # журнал не записан -> не отправляем (fail-closed)
+                    shields.opts.audit(dict(rec), payload, dict(mp))
                 status, _ctype, lines = upstream.post("/messages" if anth else "/chat/completions", payload)
             except Blocked as b:
                 safe = b.detail if all(IDENT.fullmatch(x) or re.fullmatch(r"[А-ЯЁ_: ]{1,40}", x)      # только коды и виды данных
@@ -863,7 +866,7 @@ def load_tokens(path: str) -> dict:
 
 def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: str = "127.0.0.1",
                  tokens: dict | None = None, cert: str | None = None, key: str | None = None,
-                 ner: str = "off", safe_words=(), dump_sent: str | None = None):
+                 ner: str = "off", safe_words=(), dump_sent: str | None = None, audit=None):
     if host not in LOOPBACK:                                   # доступ по сети: только с личными токенами и шифрованием
         if not tokens:
             raise SystemExit("для доступа по сети нужны личные токены пользователей (--tokens файл.json)")
@@ -882,7 +885,7 @@ def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: 
     if up_url.scheme != "https" and not (up_url.scheme == "http" and up_url.hostname in LOOPBACK):
         raise SystemExit("LLM_GATEWAY_UPSTREAM: только https (ключ провайдера идёт в заголовке); http допустим лишь для 127.0.0.1")
     d = dp.Dictionary.from_json(dict_path) if dict_path else None
-    shields = Shields(d, level, ner, safe_words, Opts(models, mode, secrets_mode, dump_sent))
+    shields = Shields(d, level, ner, safe_words, Opts(models, mode, secrets_mode, dump_sent, audit))
     up = Upstream(cfg["LLM_GATEWAY_UPSTREAM"], cfg.get("LLM_GATEWAY_API_KEY", ""), cfg.get("LLM_GATEWAY_TRANSPORT", "auto"))
     srv = ThreadingHTTPServer((host, port), make_handler(shields, up, Auth(tokens, cfg.get("LLM_GATEWAY_TOKEN", ""))))
     srv.daemon_threads = True
@@ -894,7 +897,8 @@ def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: 
     return srv, shields
 
 
-def main(argv=None) -> int:
+def main(argv=None, audit=None) -> int:
+    """audit: функция audit(rec, payload, mp) для своего журнала (обёртка компании), см. Opts."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--env-file", help="файл КЛЮЧ=значение с LLM_GATEWAY_* (переменные окружения главнее)")
     ap.add_argument("--port", type=int)
@@ -921,7 +925,7 @@ def main(argv=None) -> int:
     tokens = load_tokens(a.tokens) if a.tokens else None
     safe = [l.strip() for l in Path(a.safe_words).read_text(encoding="utf-8-sig").splitlines() if l.strip() and not l.startswith("#")] if a.safe_words else []
     srv, shields = build_server(cfg, port, a.level, a.dict_path or cfg.get("LLM_GATEWAY_DICT"), a.host, tokens, a.cert, a.key,
-                                a.ner, safe, a.dump_sent)
+                                a.ner, safe, a.dump_sent, audit)
     o = shields.opts
     scheme = "https" if a.cert else "http"
     print(f"llm_gateway: {scheme}://{a.host}:{port}/v1  уровень={a.level} system={o.system} секреты={o.secrets} пользователей={len(tokens or {}) or 'локальный режим'} "

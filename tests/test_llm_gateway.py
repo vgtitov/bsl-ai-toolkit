@@ -645,6 +645,29 @@ class MultiUserTest(unittest.TestCase):
         self.assertEqual(self.srv_shields.opts.models, ("test-model", "test-small"))   # первый шлюз не изменился
         self.assertEqual(self.srv_shields.opts.secrets, "block")
 
+    def test_audit_hook_gets_masked_payload_and_failure_blocks_send(self):
+        got = []
+        srv, _ = hp.build_server(self.cfg, 0, "standard", None, tokens={"alice": self.A},
+                                 audit=lambda rec, payload, mp: got.append((rec, payload, mp)))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        self.assertEqual(self.chat(self.A, "Клиент " + PERSON + ". Привет", base=base).status, 200)
+        rec, payload, mp = got[-1]
+        self.assertEqual(rec["user"], "alice")
+        self.assertNotIn(PERSON, payload.decode("utf-8"))       # в журнал идёт то, что ушло провайдеру
+        self.assertIn(PERSON, mp.values())                        # и карта меток этого запроса (сравнить «до» и «после»)
+        srv.shutdown()
+
+        def broken(*a):
+            raise OSError("диск полон")
+        srv, _ = hp.build_server(self.cfg, 0, "standard", None, tokens={"alice": self.A}, audit=broken)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        n = len(self.up.requests)
+        r = self.chat(self.A, "привет", base=f"http://127.0.0.1:{srv.server_address[1]}/v1")
+        self.assertEqual(r.code, 502)
+        self.assertEqual(len(self.up.requests), n)               # журнал не записан -> провайдеру ничего не ушло
+        srv.shutdown()
+
     def test_token_file_rules(self):
         d = Path(__import__("tempfile").mkdtemp())
         (d / "t.json").write_text(json.dumps({"ivan": "short"}), encoding="utf-8")
