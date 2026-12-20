@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:HTTPService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="555c6fd5-5081-4a40-82a5-739f34dae792">
+  <name>Склад</name>
+  <synonym>
+    <key>ru</key>
+    <value>Склад</value>
+  </synonym>
+  <rootURL>wms</rootURL>
+  <reuseSessions>AutoUse</reuseSessions>
+  <sessionMaxAge>20</sessionMaxAge>
+  <urlTemplates uuid="53ca26ec-d8da-4d52-b4fb-a11f9d6ac1ae">
+    <name>Остатки</name>
+    <synonym>
+      <key>ru</key>
+      <value>Остатки</value>
+    </synonym>
+    <template>/stocks/{Склад}</template>
+    <methods uuid="7e91a609-7188-4315-ba00-7a7a30e5ccc4">
+      <name>Получить</name>
+      <handler>ОстаткиПолучить</handler>
+    </methods>
+    <methods uuid="acd8dca3-3ad0-43d3-b880-5c0976705fa3">
+      <name>Записать</name>
+      <httpMethod>POST</httpMethod>
+      <handler>ОстаткиЗаписать</handler>
+    </methods>
+  </urlTemplates>
+  <urlTemplates uuid="be4b14f6-50f0-490a-ba82-9f25d9033f1f">
+    <name>Пинг</name>
+    <template>/ping</template>
+  </urlTemplates>
+</mdclass:HTTPService>

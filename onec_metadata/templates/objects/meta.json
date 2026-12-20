@@ -192,6 +192,59 @@
     "restartCountOnFailure",
     "restartIntervalOnFailure"
    ]
+  },
+  "HTTPService": {
+   "dir": "HTTPServices",
+   "manifest": "httpServices",
+   "variants": [],
+   "adopt": false,
+   "edt_order": [
+    "name",
+    "synonym",
+    "comment",
+    "rootURL",
+    "reuseSessions",
+    "sessionMaxAge"
+   ]
+  },
+  "Role": {
+   "dir": "Roles",
+   "manifest": "roles",
+   "variants": [],
+   "adopt": false,
+   "edt_order": [
+    "name",
+    "synonym",
+    "comment"
+   ],
+   "files": {
+    "edt": {
+     "Rights.rights": "Role.rights"
+    },
+    "cfg": {
+     "Ext/Rights.xml": "Role.Rights.xml"
+    }
+   }
+  },
+  "CommonForm": {
+   "dir": "CommonForms",
+   "manifest": "commonForms",
+   "variants": [],
+   "adopt": false,
+   "edt_order": [
+    "name",
+    "synonym",
+    "comment",
+    "usePurposes"
+   ],
+   "files": {
+    "edt": {
+     "Form.form": "CommonForm.form"
+    },
+    "cfg": {
+     "Ext/Form.xml": "CommonForm.Form.xml"
+    }
+   }
   }
  },
  "order": [

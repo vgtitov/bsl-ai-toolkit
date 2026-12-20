@@ -20,6 +20,13 @@
   Конфигураторе — `v8:Type`, определяемый тип — `v8:TypeSet`. Каркас — эталон EDT; источник подписки и
   `CommonModule.` в имени метода — по корпусу ERP 2.5 и выгрузке Конфигуратора (MCP EDT 2.15 источник не задаёт,
   а метод пишет без `CommonModule.`).
+- **HTTP-сервис, роль, общая форма ✅ 2026-12-20:** `object add --kind HTTPService --root-url … [--reuse-sessions
+  --session-max-age]`; шаблоны и методы — `http add-template` / `http add-method` (`--http GET|POST|…`, обработчик по
+  умолчанию `<Шаблон><Метод>`, нет функции в модуле сервиса — предупреждение). `object add --kind Role` кладёт пустой
+  файл прав, первое право в него — `role grant` (право на метод сервиса: `HTTPService.С.URLTemplate.Ш.Method.М`,
+  `Use`). `object add --kind CommonForm` — объект + пустая форма (`Form.form` / `Ext/Form.xml`), дальше `form …`.
+  Проверено: проект Конфигуратора, собранный движком, EDT импортирует без замечаний, и файлы EDT совпадают с тем,
+  что движок пишет в формате EDT. Заимствование этих видов и загрузка Конфигуратором — пока нет.
 - **`object sources`** — добавить/убрать источники существующей подписки, оба формата, стиль файла (BOM, CRLF)
   сохраняется; последний источник не убирается (тогда — `delete`), у заимствованной подписки — отказ.
 - **`adopt`** — те же виды: ссылка на объект типовой (`--base`) и значения контролируемых свойств из неё (флаги
@@ -32,7 +39,7 @@
 - Проверено: golden против файлов IDE в обоих форматах (байт в байт, кроме uuid), порядок манифеста против IDE,
   результат в EDT — без замечаний сверх тех, что EDT даёт своему новому объекту. Загрузка в базу Конфигуратором —
   ещё не проверена (нужна тестовая база).
-- **Дальше:** служебные виды (роль, подсистема, параметр сеанса, …), затем планы,
+- **Дальше:** служебные виды (подсистема, параметр сеанса, …), веб-сервис и XDTO, затем планы,
   регистры бухгалтерии/расчёта, бизнес-процессы, сервисы — `docs/object-add-design.md` §6. Свойства объекта после
   создания — `set-property` (у EDT только существующие), реквизиты — `child add`.
 
@@ -109,7 +116,8 @@
 Правит человек в IDE или это не про метаданные:
 - CommonModule (только модуль), CommonForm (форма — см. P4), CommonCommand,
   CommonPicture, CommonTemplate, CommandGroup, StyleItem, Style, Language,
-  SettingsStorage, WSReference, XDTOPackage. (ScheduledJob и EventSubscription — с 2026-12-20 `object add`, выше.)
+  SettingsStorage, WSReference, XDTOPackage. (ScheduledJob, EventSubscription, HTTPService, Role и CommonForm —
+  с 2026-12-20 `object add`, выше. Структура EDT-формы — EDT MCP; в Конфигураторе `form add-group|move|set-title`.)
 
 ## Формы (все объекты, у кого есть формы) — блок P4
 Управляемые формы (Form у Catalog/Document/…, CommonForm). Спека — `docs/superpowers/specs/*-forms-*`.

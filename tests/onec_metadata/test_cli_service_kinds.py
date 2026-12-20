@@ -73,3 +73,24 @@ def test_child_add_synonym_languages(tmp_path):
     r = run("child", "add", str(mdo), "--kind", "Attribute", "--name", "Код", "--type", "String",
             "--synonym", "ru=Код", "--synonym", "ru=Ещё")
     assert r.returncode == 2 and "язык один раз" in r.stderr
+
+
+def test_http_service_template_method_role(tmp_path):
+    src = tmp_path / "cfg"
+    shutil.copytree(SKEL / "cfg_base", src)
+    r = run("object", "add", "--src", str(src), "--kind", "HTTPСервис", "--name", "Склад", "--root-url", "wms",
+            "--reuse-sessions", "Use")
+    assert r.returncode == 0, r.stderr
+    r = run("http", "add-template", "--src", str(src), "--service", "Склад", "--name", "Остатки",
+            "--template", "/stocks", "--synonym", "ru=Остатки")
+    assert r.returncode == 0, r.stderr
+    r = run("http", "add-method", "--src", str(src), "--service", "Склад", "--template", "Остатки",
+            "--name", "Записать", "--http", "POST")
+    assert r.returncode == 0 and "HTTPService.Склад.URLTemplate.Остатки.Method.Записать" in r.stdout, r.stderr
+    assert "нет функции ОстаткиЗаписать" in r.stderr
+    assert run("object", "add", "--src", str(src), "--kind", "Роль", "--name", "Р").returncode == 0
+    r = run("role", "grant", str(src / "Roles" / "Р" / "Ext" / "Rights.xml"),
+            "--ref", "HTTPService.Склад.URLTemplate.Остатки.Method.Записать", "--right", "Use")
+    assert r.returncode == 0, r.stderr
+    r = run("object", "add", "--src", str(src), "--kind", "HTTPService", "--name", "Без")
+    assert r.returncode == 2 and "--root-url" in r.stderr

@@ -27,6 +27,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from onec_metadata.ops import OpPreconditionError
+from onec_metadata.ops import http_service as hs
 from onec_metadata.ops import service_kinds as sk
 from onec_metadata.validate import validate_name, validate_object_ref
 
@@ -49,6 +50,9 @@ RU = {
     "Report": ("Отчет", ["Отчет\\w*"]),
     "EventSubscription": ("ПодпискаНаСобытие", ["ПодпискаНаСобытие", "ПодпискиНаСобытия"]),
     "ScheduledJob": ("РегламентноеЗадание", ["Регламентн\\w*Задани\\w*"]),
+    "HTTPService": ("HTTPСервис", ["HTTPСервис\\w*"]),
+    "Role": ("Роль", ["Роль", "Роли"]),
+    "CommonForm": ("ОбщаяФорма", ["ОбщаяФорма", "ОбщиеФормы"]),
 }
 KIND_ALIASES = {k.lower(): k for k in SUPPORTED} | {ru.lower(): k for k, (ru, _) in RU.items()}
 
@@ -352,7 +356,7 @@ def add(src: Path, kind: str, name: str, synonyms: dict[str, str] | None = None,
         context: str | None = None, privileged: bool = False, periodicity: str | None = None,
         write_mode: str | None = None, register_type: str | None = None,
         subscription: "sk.Subscription | None" = None, job: "sk.Job | None" = None,
-        name_prefix: str | None = None) -> Path:
+        http: "hs.HttpService | None" = None, name_prefix: str | None = None) -> Path:
     """Собственный объект по эталону IDE. Возвращает путь к файлу объекта.
 
     `name_prefix` — префикс имени в расширении, если команда договорилась о своём, а не о `NamePrefix`
@@ -371,6 +375,9 @@ def add(src: Path, kind: str, name: str, synonyms: dict[str, str] | None = None,
     if (job is not None) != (kind == "ScheduledJob"):
         raise OpPreconditionError("--method и свойства задания — только для регламентного задания, "
                                   "и --method для него обязателен")
+    if (http is not None) != (kind == "HTTPService"):
+        raise OpPreconditionError("--root-url и свойства сервиса — только для HTTP-сервиса, и --root-url для него "
+                                  "обязателен")
     variant = ""
     if kind == "CommonModule":
         if context not in CM_CONTEXT:
@@ -396,18 +403,24 @@ def add(src: Path, kind: str, name: str, synonyms: dict[str, str] | None = None,
         subscription = sk.prepare_subscription(p.root, p.fmt, subscription)
     if job is not None:
         job = sk.prepare_job(p.root, p.fmt, job)
+    if http is not None:
+        http = hs.prepare(http)
     text = render(_template(p.fmt, "own", kind + (f"@{variant}" if variant else "")), p.fmt, name, synonyms)
     for opt, (tag, default, _) in params.items():
         text = (_set_edt_prop(text, kind, tag, given[opt], default) if p.fmt == "edt"
                 else _set_cfg_prop(text, tag, given[opt]))
-    extra = []
+    obj_dir = p.root / META["kinds"][kind]["dir"] / name
+    # свои файлы вида рядом с объектом (форма общей формы, пустые права роли) — по эталону IDE
+    extra = [(obj_dir / rel, (TPL / p.fmt / "own" / tpl).read_text(encoding="utf-8"))
+             for rel, tpl in META["kinds"][kind].get("files", {}).get(p.fmt, {}).items()]
+    if http is not None:
+        text = hs.fill(text, p.fmt, http, lambda t, tag, v, d: _set_edt_prop(t, kind, tag, v, d))
     if subscription is not None:
         text = sk.fill_subscription(text, p.fmt, subscription)
     if job is not None:
         text = sk.fill_job(text, p.fmt, job, lambda t, tag, v, d: _set_edt_prop(t, kind, tag, v, d))
         if job.repeat_seconds:
             rel, sched = sk.schedule(p.fmt, job.repeat_seconds)
-            obj_dir = p.root / META["kinds"][kind]["dir"] / name
             extra.append((obj_dir / rel, sched))
     path = p.main_file(kind, name)
     _commit_new(p, path, text, _manifest_add(p, kind, name), extra)

@@ -119,6 +119,26 @@ def build_parser() -> argparse.ArgumentParser:
     oa.add_argument("--restart-count", type=int, help="регламентное задание: повторов при аварии (в IDE — 3)")
     oa.add_argument("--restart-interval", type=int, help="регламентное задание: интервал повтора, с (в IDE — 10)")
     oa.add_argument("--repeat-seconds", type=int, help="регламентное задание: расписание — ежедневно каждые N секунд")
+    oa.add_argument("--root-url", help="HTTP-сервис: корневой URL (без '/')")
+    oa.add_argument("--reuse-sessions", choices=["DontUse", "Use", "AutoUse"],
+                    help="HTTP-сервис: повторное использование сеансов (в IDE — AutoUse)")
+    oa.add_argument("--session-max-age", type=int, help="HTTP-сервис: время жизни сеанса, с (в IDE — 20)")
+    ht = sub.add_parser("http", help="HTTP-сервис: шаблоны URL и методы")
+    htsub = ht.add_subparsers(dest="htcmd", required=True)
+    hta = htsub.add_parser("add-template", help="шаблон URL сервиса")
+    hta.add_argument("--src", required=True, help="src EDT | каталог выгрузки")
+    hta.add_argument("--service", required=True)
+    hta.add_argument("--name", required=True)
+    hta.add_argument("--template", required=True, help="путь от корня сервиса: /orders/{Номер}")
+    hta.add_argument("--synonym", action="append", default=[], help="ЯЗЫК=ТЕКСТ, можно несколько")
+    htm = htsub.add_parser("add-method", help="метод шаблона URL")
+    htm.add_argument("--src", required=True)
+    htm.add_argument("--service", required=True)
+    htm.add_argument("--template", required=True, help="имя шаблона URL")
+    htm.add_argument("--name", required=True)
+    htm.add_argument("--http", default="GET", help="GET|POST|PUT|DELETE|PATCH|… (по умолчанию GET)")
+    htm.add_argument("--handler", help="функция модуля сервиса (по умолчанию <Шаблон><Метод>)")
+    htm.add_argument("--synonym", action="append", default=[], help="ЯЗЫК=ТЕКСТ, можно несколько")
     osrc = obsub.add_parser("sources", help="подписка на событие: добавить/убрать источники")
     osrc.add_argument("--src", required=True)
     osrc.add_argument("--name", required=True, help="имя подписки")
@@ -357,9 +377,13 @@ def main() -> None:
                 job = (sk.Job(ns.method or "", ns.description, ns.key, b[ns.use], b[ns.predefined],
                               ns.restart_count, ns.restart_interval, ns.repeat_seconds)
                        if kind == "ScheduledJob" or any(x is not None for x in job_opts) else None)
+                from onec_metadata.ops import http_service as hs
+                http = (hs.HttpService(ns.root_url or "", ns.reuse_sessions, ns.session_max_age)
+                        if kind == "HTTPService" or ns.root_url or ns.reuse_sessions or ns.session_max_age is not None
+                        else None)
                 path = obj.add(Path(ns.src), kind, ns.name, syn, context=ns.context, privileged=ns.privileged,
                                periodicity=ns.periodicity, write_mode=ns.write_mode,
-                               register_type=ns.register_type, subscription=sub_, job=job,
+                               register_type=ns.register_type, subscription=sub_, job=job, http=http,
                                name_prefix=ns.name_prefix)
                 print(f"создан: {path}")
                 if kind == "ScheduledJob" and b[ns.predefined]:
@@ -372,6 +396,24 @@ def main() -> None:
             else:
                 for x in obj.delete(Path(ns.src), ns.ref):
                     print(f"удалён: {x}")
+            print("проверь в IDE: EDT — get_project_errors; Конфигуратор — загрузка в тестовую базу")
+        elif ns.cmd == "http":
+            from onec_metadata.ops import http_service as hs
+            from onec_metadata.ops import object as obj
+            syn = {}
+            for kv in ns.synonym:
+                lang, sep, text = kv.partition("=")
+                if not sep or not lang or lang in syn:
+                    raise OpPreconditionError(f"--synonym '{kv}': ожидается ЯЗЫК=ТЕКСТ, язык один раз")
+                syn[lang] = text
+            p = obj.open_project(Path(ns.src))
+            if ns.htcmd == "add-template":
+                hs.add_template(p.root, p.fmt, ns.service, ns.name, ns.template, syn)
+                print(f"шаблон {ns.name} добавлен в {ns.service}")
+            else:
+                h = hs.add_method(p.root, p.fmt, ns.service, ns.template, ns.name, ns.http, ns.handler, syn)
+                print(f"метод {ns.template}.{ns.name} добавлен, обработчик {h}; право: role grant "
+                      f"--ref HTTPService.{ns.service}.URLTemplate.{ns.template}.Method.{ns.name} --right Use")
             print("проверь в IDE: EDT — get_project_errors; Конфигуратор — загрузка в тестовую базу")
         elif ns.cmd == "set-property":
             from onec_metadata.ops.set_property import set_property

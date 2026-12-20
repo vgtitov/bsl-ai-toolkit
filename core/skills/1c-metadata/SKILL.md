@@ -61,7 +61,8 @@ EDT-нюансы: `.mdo` опускает свойства со значение
 ## Объект целиком: создать, заимствовать, удалить (`1c-meta object`)
 Новый объект — НЕ клоном соседа и НЕ ручным XML: `object add` пишет эталон, снятый у самого EDT, и строку в
 манифесте, оба формата. Виды: CommonModule, InformationRegister, AccumulationRegister, Catalog, Document, Enum,
-Constant, DataProcessor, Report, EventSubscription, ScheduledJob (остальные — пока человек в IDE,
+Constant, DataProcessor, Report, EventSubscription, ScheduledJob, HTTPService, Role, CommonForm (остальные — пока
+человек в IDE,
 `onec_metadata/COVERAGE_MAP.md`).
 ```
 1c-meta object add   --src <src EDT | выгрузка> --kind Справочник --name анТовары --synonym ru=Товары
@@ -75,6 +76,13 @@ Constant, DataProcessor, Report, EventSubscription, ScheduledJob (остальн
 1c-meta object add   --src … --kind РегламентноеЗадание --name анОбмен --method анОбмен.Выполнить \
     [--predefined true] [--use false] [--restart-count 3 --restart-interval 10] [--repeat-seconds 900] \
     [--description …] [--key …]
+1c-meta object add   --src … --kind HTTPService --name анСклад --root-url wms [--reuse-sessions AutoUse] [--session-max-age 20]
+1c-meta http add-template --src … --service анСклад --name Остатки --template /stocks/{Склад} [--synonym ru=…]
+1c-meta http add-method   --src … --service анСклад --template Остатки --name Получить [--http POST] [--handler …]
+1c-meta object add   --src … --kind Role --name анДоступСклад     # + пустой файл прав
+1c-meta role grant <Roles/анДоступСклад/Ext/Rights.xml | Rights.rights> \
+    --ref HTTPService.анСклад.URLTemplate.Остатки.Method.Получить --right Use
+1c-meta object add   --src … --kind CommonForm --name анНастройки  # + пустая форма, дальше form add-…
 1c-meta object delete --src … --ref Catalog.анТовары
 ```
 - В расширении имя своего объекта — с `namePrefix` (`ан`), иначе отказ. Если команда договорилась о другом
@@ -82,6 +90,9 @@ Constant, DataProcessor, Report, EventSubscription, ScheduledJob (остальн
 - Подписка и задание: обработчик/метод — экспортная процедура общего модуля, который есть в проекте; источник —
   объект проекта (в расширении объект типовой сначала `adopt`). Сначала пишется процедура, потом привязка —
   как требует и EDT. `delete` подсказывает, что процедура осталась в модуле.
+- HTTP-сервис: функцию-обработчик `<Шаблон><Метод>(Запрос)` в модуле сервиса пишешь сам (движок
+  предупреждает, если её нет); право `Use` выдаётся на МЕТОД, не на сервис. Публикация на веб-сервере и
+  пользователь под сервис — не метаданные, это админ.
 - Новое ПРЕДОПРЕДЕЛЁННОЕ регламентное задание после выката может не стартовать по расписанию, пока его не
   пересохранят в базе — после обновления проверь запуск, а не только загрузку.
 - `adopt` пишет ссылку на объект типовой и значения контролируемых свойств из неё. EDT MCP
