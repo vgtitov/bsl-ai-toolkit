@@ -160,6 +160,38 @@
     "dataLockControlMode",
     "enableTotalsSplitting"
    ]
+  },
+  "EventSubscription": {
+   "dir": "EventSubscriptions",
+   "manifest": "eventSubscriptions",
+   "variants": [],
+   "adopt": true,
+   "edt_order": [
+    "name",
+    "synonym",
+    "comment",
+    "source",
+    "event",
+    "handler"
+   ]
+  },
+  "ScheduledJob": {
+   "dir": "ScheduledJobs",
+   "manifest": "scheduledJobs",
+   "variants": [],
+   "adopt": true,
+   "edt_order": [
+    "name",
+    "synonym",
+    "comment",
+    "methodName",
+    "description",
+    "key",
+    "use",
+    "predefined",
+    "restartCountOnFailure",
+    "restartIntervalOnFailure"
+   ]
   }
  },
  "order": [
