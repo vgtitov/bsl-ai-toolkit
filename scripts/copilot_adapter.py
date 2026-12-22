@@ -62,6 +62,7 @@ EXIT_AUTH = 77
 EXIT_CONFIG = 78
 
 EXIT_LIMIT = 75      # дневной лимит Copilot: отдельный код, вызывающий переходит к следующему звену цепочки
+AUTO_ONLY_MARKER = "TOOLKIT_COPILOT_MENU:AUTO_ONLY"
 # Страница отвечает обычным текстом, а не ошибкой: «You've used your daily chat limit. Please try again later.
 # Upgrade to keep going». Фразы en и ru, регистр не важен; список общий с operkontur-work-bundle (copilot_delegate).
 LIMIT_PHRASES = ("daily chat limit", "reached your limit", "try again later", "upgrade to keep going", "used your daily",
@@ -224,6 +225,18 @@ def do_login():
 class ModelUnavailable(RuntimeError):
     """Пункт не появился в открытом меню, запрос ещё не отправлялся."""
 
+    def __init__(self, model: str, auto_only: bool = False):
+        super().__init__(model)
+        self.auto_only = auto_only
+
+
+class SelectorObstructed(RuntimeError):
+    """Селектор модели нельзя открыть, запрос ещё не отправлялся."""
+
+
+class ModelOptionObstructed(RuntimeError):
+    """Пункт модели виден, но его нельзя выбрать, запрос ещё не отправлялся."""
+
 
 def _visible(option, timeout=3000):
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -234,28 +247,52 @@ def _visible(option, timeout=3000):
     return True
 
 
+_SELECTOR_SUFFIX = re.compile(r"(?:^|,\s*)Model Selector$")
+_AUTO_MENU_ITEM = re.compile(r"^Auto(?:\s|$)")
+
+
+def _auto_only_menu(page) -> bool:
+    """Только один видимый пункт Auto означает, что меню действительно Auto-only."""
+    items = page.locator(_ITEMS)
+    visible_count = sum(items.nth(index).is_visible() for index in range(items.count()))
+    auto = page.get_by_role("menuitem", name=_AUTO_MENU_ITEM).first
+    return visible_count == 1 and _visible(auto)
+
+
+def _unavailable(page, model: str) -> ModelUnavailable:
+    return ModelUnavailable(model, auto_only=model != "auto" and _auto_only_menu(page))
+
+
 def _select_model(page, model: str) -> None:
-    selector = page.get_by_role("button", name="Model Selector")
+    selector = page.get_by_role("button", name=_SELECTOR_SUFFIX)
+    if model == "auto" and selector.get_attribute("aria-label", timeout=5000) == "Auto, Model Selector":
+        return
     if selector.get_attribute("aria-expanded", timeout=5000) != "true":
-        selector.click(timeout=5000)
+        try:
+            selector.click(timeout=5000)
+        except Exception as error:
+            raise SelectorObstructed from error
     # Отсутствие открытого меню — технический сбой, а не повод сменить режим.
     page.locator(_ITEMS).first.wait_for(state="visible", timeout=5000)
     if model == DEFAULT_MODEL:
         trigger = page.get_by_role("menuitem", name=re.compile(r"^" + re.escape(GPT_SUBMENU_TRIGGER) + r"(?:\s|$)")).first
         if not _visible(trigger):
-            raise ModelUnavailable(model)
+            raise _unavailable(page, model)
         trigger.focus(timeout=5000)
         page.keyboard.press("ArrowRight")
         gpt = page.locator(_ITEMS, has_text=re.compile(r"^\s*GPT-"))
         if not _visible(gpt.first):
-            raise ModelUnavailable(model)
+            raise _unavailable(page, model)
         deeper = gpt.filter(has_text="Think deeper").first
         (deeper if _visible(deeper) else gpt.first).click(timeout=5000)
         return
     option = page.locator(_ITEMS, has_text=re.compile(r"^\s*" + re.escape(MODEL_MENU_LABEL[model]))).first
     if not _visible(option):
-        raise ModelUnavailable(model)
-    option.click(timeout=5000)
+        raise _unavailable(page, model)
+    try:
+        option.click(timeout=5000)
+    except Exception as error:
+        raise ModelOptionObstructed from error
 
 
 def _choose_model(page, requested: str | None) -> str:
@@ -443,6 +480,12 @@ def _ask_once(prompt: str, model: str | None, new_chat: bool, headless: bool, wa
             except ModelUnavailable:
                 ctx.close()
                 raise
+            except SelectorObstructed:
+                ctx.close()
+                raise
+            except ModelOptionObstructed:
+                ctx.close()
+                raise
             except Exception:
                 if attempt == 2:
                     raise
@@ -523,9 +566,19 @@ def main():
     try:
         answer = ask(a.prompt, model=model, new_chat=not a.continue_chat,
                      headless=False if a.visible else None, wait_timeout=a.wait_timeout, files=a.file)
-    except ModelUnavailable:
+    except ModelUnavailable as error:
+        if error.auto_only:
+            print(AUTO_ONLY_MARKER, file=sys.stderr)
+            print("В меню Copilot доступен только Auto. Запрос не отправлен.", file=sys.stderr)
+            return EXIT_MODEL
         print("Запрошенный режим недоступен в меню Copilot. Проверьте AI_TOOLKIT_COPILOT_MODEL.", file=sys.stderr)
         return EXIT_MODEL
+    except SelectorObstructed:
+        print("Селектор модели Copilot недоступен. Запрос не отправлен.", file=sys.stderr)
+        return 2
+    except ModelOptionObstructed:
+        print("Пункт выбранного режима Copilot перекрыт. Запрос не отправлен.", file=sys.stderr)
+        return 2
     except AuthError:
         print("Профиль Copilot требует входа. Запустите copilot_adapter.py --login.", file=sys.stderr)
         return EXIT_AUTH
