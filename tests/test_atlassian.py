@@ -350,6 +350,7 @@ def test_windows_conf_publish_rejects_real_junction_without_attachment_api_calls
     image = target / "real.png"
     image.write_bytes(VALID_PNG)
     junction = tmp_path / "junction"
+    page = tmp_path / "page.md"
     try:
         result = subprocess.run(
             ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(target)],
@@ -360,7 +361,6 @@ def test_windows_conf_publish_rejects_real_junction_without_attachment_api_calls
         attrs = getattr(os.lstat(junction), "st_file_attributes", 0)
         if not attrs & 0x00000400:
             pytest.fail("BLOCKED RELEASE: junction lacks reparse attribute")
-        page = tmp_path / "page.md"
         page.write_text("# Synthetic\n![Image](junction/real.png)\n", encoding="utf-8")
         api_calls = []
 
@@ -376,6 +376,8 @@ def test_windows_conf_publish_rejects_real_junction_without_attachment_api_calls
     finally:
         if os.path.lexists(junction):
             junction.rmdir()
+        if page.exists():
+            page.unlink()
         if image.exists():
             image.unlink()
         if target.exists():
@@ -396,6 +398,7 @@ def test_windows_conf_publish_rejects_real_junction_target_outside_document(monk
     image = target / "real.png"
     image.write_bytes(VALID_PNG)
     junction = document_dir / "outside-link"
+    page = document_dir / "page.md"
     try:
         result = subprocess.run(
             ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(target)],
@@ -405,7 +408,6 @@ def test_windows_conf_publish_rejects_real_junction_target_outside_document(monk
             pytest.fail("BLOCKED RELEASE: native junction creation unavailable")
         if not getattr(os.lstat(junction), "st_file_attributes", 0) & 0x00000400:
             pytest.fail("BLOCKED RELEASE: junction lacks reparse attribute")
-        page = document_dir / "page.md"
         page.write_text("# Synthetic\n![Image](outside-link/real.png)\n", encoding="utf-8")
         api_calls = []
 
@@ -421,6 +423,8 @@ def test_windows_conf_publish_rejects_real_junction_target_outside_document(monk
     finally:
         if os.path.lexists(junction):
             junction.rmdir()
+        if page.exists():
+            page.unlink()
         if image.exists():
             image.unlink()
         if target.exists():
@@ -436,6 +440,7 @@ def test_upload_rejects_unsafe_attachment_name_before_api(monkeypatch, name):
         atlassian._upload("7", name, VALID_PNG)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permits quote and backslash filenames")
 def test_publish_rejects_unsafe_attachment_name_before_api(monkeypatch, tmp_path):
     name = 'bad"slash\\name.png'
     (tmp_path / name).write_bytes(VALID_PNG)
@@ -450,6 +455,23 @@ def test_publish_rejects_unsafe_attachment_name_before_api(monkeypatch, tmp_path
     monkeypatch.setattr(atlassian, "_req", fail_api)
     monkeypatch.setattr(atlassian, "_upload", fail_api)
     with pytest.raises(ValueError, match="имя вложения"):
+        atlassian.conf_publish(str(page), "99", None, False, linkify=False)
+    assert api_calls == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path rules")
+def test_windows_publish_rejects_invalid_attachment_path_before_api(monkeypatch, tmp_path):
+    page = tmp_path / "page.md"
+    page.write_text("# Synthetic\n![Image](C:/outside.png)\n", encoding="utf-8")
+    api_calls = []
+
+    def fail_api(*args, **kwargs):
+        api_calls.append((args, kwargs))
+        pytest.fail("API called before Windows path validation")
+
+    monkeypatch.setattr(atlassian, "_req", fail_api)
+    monkeypatch.setattr(atlassian, "_upload", fail_api)
+    with pytest.raises(SystemExit, match="путь картинки"):
         atlassian.conf_publish(str(page), "99", None, False, linkify=False)
     assert api_calls == []
 
