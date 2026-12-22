@@ -159,6 +159,24 @@ def check_source_exists(root: Path, fmt: str, source: str) -> None:
 
 # ---------- подписка ----------
 
+def _type_id(root: Path, source: str) -> str:
+    """TypeId сгенерированного типа источника в выгрузке Конфигуратора; '~' (в конец), если не найден."""
+    kind, name = source.split(".")
+    d = SOURCE_DIRS[kind]
+    path = root / d / f"{name}.xml" if d else None
+    if not path or not path.is_file():
+        return "~"
+    m = re.search(rf'<xr:GeneratedType name="{re.escape(source)}"[^>]*>\s*<xr:TypeId>([0-9a-f-]+)<',
+                  path.read_bytes().decode("utf-8-sig"))
+    return m.group(1) if m else "~"
+
+
+def order_sources(root: Path, fmt: str, sources: list[str]) -> list[str]:
+    """Конфигуратор хранит источники подписки по возрастанию TypeId (строкой): так их выгружает платформа
+    (проверено загрузкой и выгрузкой ibcmd 8.3.27). EDT — в порядке добавления."""
+    return sorted(sources, key=lambda s: _type_id(root, s)) if fmt == "cfg" else sources
+
+
 def _sources_edt(sources: list[str]) -> str:
     return "  <source>\n" + "".join(f"    <types>{escape(s)}</types>\n" for s in sources) + "  </source>\n"
 
@@ -179,7 +197,7 @@ def prepare_subscription(root: Path, fmt: str, sub: Subscription) -> Subscriptio
         if s in sources:
             raise OpPreconditionError(f"источник {s} указан дважды")
         sources.append(s)
-    return Subscription(sources, normalize_event(sub.event),
+    return Subscription(order_sources(root, fmt, sources), normalize_event(sub.event),
                         normalize_method(root, fmt, sub.handler, "обработчик"))
 
 
@@ -241,6 +259,7 @@ def change_sources(path: Path, root: Path, fmt: str, add: list[str], remove: lis
         cur.append(s)
     if not cur:
         raise OpPreconditionError("у подписки не останется источников — удали подписку целиком (object delete)")
+    cur = order_sources(root, fmt, cur)
     text = _write_sources(text, fmt, cur).replace("\n", nl)
     path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
     return cur

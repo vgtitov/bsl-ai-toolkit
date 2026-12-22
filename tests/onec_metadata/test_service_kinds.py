@@ -141,6 +141,38 @@ def test_subscription_refusals(tmp_path, fmt):
     assert not (src / "EventSubscriptions").exists()
 
 
+def set_type_id(src: Path, source: str, type_id: str) -> None:
+    kind, name = source.split(".")
+    f = src / sk.SOURCE_DIRS[kind] / f"{name}.xml"
+    text = re.sub(rf'(<xr:GeneratedType name="{source}"[^>]*>\s*<xr:TypeId>)[0-9a-f-]+',
+                  lambda m: m.group(1) + type_id, read(f))
+    f.write_bytes(text.encode("utf-8"))
+
+
+def test_cfg_sources_ordered_by_type_id_like_platform(tmp_path):
+    """Платформа выгружает источники подписки по возрастанию TypeId сгенерированного типа (строкой), а не по
+    имени и не в порядке добавления: проверено загрузкой и выгрузкой ibcmd 8.3.27.1606 (5 источников)."""
+    src = prepared(tmp_path, "cfg")
+    obj.add(src, "Document", "Заказ", {})
+    obj.add(src, "Catalog", "Альфа", {})
+    set_type_id(src, "CatalogObject.Товары", "cc1b1bb6-11b4-4a4c-9fb6-e11495ec60fe")
+    set_type_id(src, "DocumentObject.Заказ", "24e9739a-ecaa-45a2-a25c-ea4880aba02e")
+    set_type_id(src, "CatalogObject.Альфа", "6e0189bc-293e-4d3c-9db9-277bdbdd0cf7")
+    path = obj.add(src, "EventSubscription", "П", {}, subscription=subscription("CatalogObject.Товары",
+                                                                                "DocumentObject.Заказ"))
+    assert sk._read_sources(read(path), "cfg") == ["DocumentObject.Заказ", "CatalogObject.Товары"]
+    assert obj.change_sources(src, "П", add=["CatalogObject.Альфа"]) == [
+        "DocumentObject.Заказ", "CatalogObject.Альфа", "CatalogObject.Товары"]
+
+
+def test_edt_sources_keep_given_order(tmp_path):
+    src = prepared(tmp_path, "edt")
+    obj.add(src, "Document", "Заказ", {})
+    path = obj.add(src, "EventSubscription", "П", {}, subscription=subscription("DocumentObject.Заказ",
+                                                                                "CatalogObject.Товары"))
+    assert sk._read_sources(read(path), "edt") == ["DocumentObject.Заказ", "CatalogObject.Товары"]
+
+
 @pytest.mark.parametrize("fmt", ["edt", "cfg"])
 def test_sources_add_remove_keep_bytes_style(tmp_path, fmt):
     src = prepared(tmp_path, fmt)
@@ -148,8 +180,8 @@ def test_sources_add_remove_keep_bytes_style(tmp_path, fmt):
     path = obj.add(src, "EventSubscription", "П", {}, subscription=subscription("CatalogObject.Товары"))
     raw = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")     # как после Windows-выгрузки
     path.write_bytes(raw)
-    assert obj.change_sources(src, "П", add=["ДокументОбъект.Заказ"]) == ["CatalogObject.Товары",
-                                                                          "DocumentObject.Заказ"]
+    assert sorted(obj.change_sources(src, "П", add=["ДокументОбъект.Заказ"])) == ["CatalogObject.Товары",
+                                                                                  "DocumentObject.Заказ"]
     assert obj.change_sources(src, "П", remove=["CatalogObject.Товары"]) == ["DocumentObject.Заказ"]
     b = path.read_bytes()
     assert b.count(b"\n") == b.count(b"\r\n")
@@ -299,3 +331,31 @@ def test_adopt_service_kinds(tmp_path, fmt, kind):
     ext = project(tmp_path, fmt, "ext")
     text = read(obj.adopt(ext, base, f"{kind}.Ч"))
     assert "Adopted" in text
+
+
+# ---------- выгрузка платформы ----------
+
+def test_cfg_output_equals_platform_export(tmp_path):
+    """Эталон `platform_cfg` — выгрузка платформы (ibcmd 8.3.27.1606 `config import` → `config check` →
+    `config export`) проекта, который собрал движок. Повторная сборка движком должна совпасть с ней байт в байт,
+    кроме uuid."""
+    src = project(tmp_path, "cfg")
+    obj.add(src, "Document", "Заказ", {"ru": "Заказ"})
+    obj.add(src, "CommonModule", "ОбработчикиСобытий", {"ru": "Обработчики событий"}, context="server")
+    bsl = module_bsl(src, "cfg", "ОбработчикиСобытий")
+    bsl.parent.mkdir(parents=True, exist_ok=True)
+    bsl.write_text("Процедура ЗаказПриЗаписи(Источник, Отказ) Экспорт\nКонецПроцедуры\n\n"
+                   "Процедура ВыгрузкаОстатков() Экспорт\nКонецПроцедуры\n", encoding="utf-8-sig")
+    made = {
+        "EventSubscriptions/ЗаказПриЗаписи.xml": obj.add(
+            src, "EventSubscription", "ЗаказПриЗаписи", {"ru": "Заказ при записи"},
+            subscription=sk.Subscription(["DocumentObject.Заказ"], "OnWrite", "ОбработчикиСобытий.ЗаказПриЗаписи")),
+        "ScheduledJobs/ВыгрузкаОстатков.xml": obj.add(
+            src, "ScheduledJob", "ВыгрузкаОстатков", {"ru": "Выгрузка остатков"},
+            job=sk.Job(method="ОбработчикиСобытий.ВыгрузкаОстатков", description="Выгрузка остатков",
+                       key="stocks")),
+    }
+    for rel, path in made.items():
+        platform = (FIX / "platform_cfg" / rel).read_bytes()
+        assert path.read_bytes().startswith(b"\xef\xbb\xbf") and platform.startswith(b"\xef\xbb\xbf")
+        assert norm(read(path)) == norm(platform.decode("utf-8")), rel
