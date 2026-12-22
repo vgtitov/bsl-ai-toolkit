@@ -1,0 +1,40 @@
+name: Toolkit 127 Windows validation
+on:
+  push:
+    branches: [validate/toolkit-127-windows]
+permissions:
+  contents: read
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest
+      - name: Run existing and native Windows acceptance tests
+        run: python -m pytest tests/test_atlassian.py -q --junitxml=toolkit127-window-tests.xml
+      - name: Require actual Win32 accept and reject passes
+        shell: pwsh
+        run: |
+          @'
+          from collections import Counter
+          from xml.etree import ElementTree as ET
+          required = {
+              "test_windows_conf_publish_accepts_real_regular_image",
+              "test_windows_conf_publish_rejects_real_junction_without_attachment_api_calls",
+              "test_windows_conf_publish_rejects_real_junction_target_outside_document",
+          }
+          found = Counter()
+          for case in ET.parse("toolkit127-window-tests.xml").iter("testcase"):
+              name = case.get("name")
+              if name in required:
+                  assert all(child.tag not in {"failure", "error", "skipped"} for child in case), name
+                  found[name] += 1
+          assert found == Counter({name: 1 for name in required}), found
+          print("All three required native Windows acceptance cases passed.")
+          '@ | python -
