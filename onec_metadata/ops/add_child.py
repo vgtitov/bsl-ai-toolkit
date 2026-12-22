@@ -16,6 +16,8 @@ import copy
 import uuid as uuidlib
 from pathlib import Path
 
+from lxml import etree
+
 from onec_metadata.formats import configurator as cfg
 from onec_metadata.ops import OpPreconditionError
 from onec_metadata.validate import validate_name, validate_type_ref
@@ -68,6 +70,159 @@ def _reidentify_cfg(new, old_name: str, new_name: str) -> None:
         if nm and old_name and nm.endswith("." + old_name):
             gt.set("name", nm[: -len(old_name)] + new_name)
 
+# Поведение типизированного элемента, которое клон НЕ должен брать у образца (иначе новый реквизит молча
+# получает чужой индекс, проверку заполнения, связи параметров выбора с реквизитами образца): значения, как
+# у нового элемента в IDE. Конфигуратор — (тег, значение; None = пусто), EDT — тег убирается (IDE не пишет
+# умолчание), кроме fullTextSearch (EDT пишет Use) и fillValue (UndefinedValue).
+_CFG_RESET = (("Indexing", "DontIndex"), ("FillChecking", "DontCheck"), ("FullTextSearch", "Use"),
+              ("Comment", None), ("ToolTip", None), ("Format", None), ("EditFormat", None),
+              ("ChoiceParameterLinks", None), ("ChoiceParameters", None), ("LinkByType", None))
+_EDT_DROP = ("indexing", "fillChecking", "comment", "toolTip", "format", "editFormat",
+             "choiceParameterLinks", "choiceParameters", "linkByType")
+
+
+def _reset_cfg_behaviour(props) -> None:
+    for tag, value in _CFG_RESET:
+        for el in props.xpath(f"md:{tag}", namespaces=cfg.NS):
+            for kid in list(el):
+                el.remove(kid)
+            el.text = value
+    for fv in props.xpath("md:FillValue", namespaces=cfg.NS):
+        for kid in list(fv):
+            fv.remove(kid)
+        fv.attrib.clear()
+        fv.text = None
+        fv.set(cfg.q("xsi", "nil"), "true")
+
+
+def _reset_edt_behaviour(new) -> None:
+    cfg.remove_children(new, new.xpath(" | ".join(_EDT_DROP)))
+    for el in new.xpath("fullTextSearch"):
+        el.text = "Use"
+    for fv in new.xpath("fillValue"):
+        for kid in list(fv):
+            fv.remove(kid)
+        fv.attrib.clear()
+        fv.text = None
+        fv.set(cfg.q("xsi", "type"), "core:UndefinedValue")
+
+
+def _normalize_synonym(synonym) -> dict:
+    if isinstance(synonym, dict):
+        return dict(synonym)
+    return {None: synonym}                  # один текст — на основной язык образца
+
+
+def _set_synonym_cfg(props, synonym) -> None:
+    """Синоним клона: ровно заданные языки (а не текст во всех языках образца — en с русским текстом)."""
+    syns = props.xpath("md:Synonym", namespaces=cfg.NS)
+    if not syns:
+        return
+    syn = syns[0]
+    wanted = _normalize_synonym(synonym)
+    items = syn.xpath("v8:item", namespaces=cfg.NS)
+    if not items:
+        if not any(wanted.values()):
+            return
+        lvl, nl = _indent_of(syn), _nl_of(syn)
+        syn.text = nl + lvl + "\t"
+        item = etree.SubElement(syn, cfg.q("v8", "item"))
+        item.text = nl + lvl + "\t\t"
+        lang = etree.SubElement(item, cfg.q("v8", "lang"))
+        lang.text, lang.tail = "ru", nl + lvl + "\t\t"
+        content = etree.SubElement(item, cfg.q("v8", "content"))
+        content.tail = nl + lvl + "\t"
+        item.tail = nl + lvl
+        items = [item]
+    langs = [i.xpath("string(v8:lang)", namespaces=cfg.NS) for i in items]
+    if None in wanted:
+        wanted = {("ru" if "ru" in langs else langs[0]): wanted[None]}
+    template, prev, keep = items[0], None, []
+    for lang, text in wanted.items():
+        el = template if prev is None else copy.deepcopy(template)
+        if prev is not None:
+            cfg.place_after(prev, el)
+        el.xpath("v8:lang", namespaces=cfg.NS)[0].text = lang
+        el.xpath("v8:content", namespaces=cfg.NS)[0].text = text
+        keep.append(el)
+        prev = el
+    cfg.remove_children(syn, [i for i in syn.xpath("v8:item", namespaces=cfg.NS) if i not in keep])
+
+
+def _set_synonym_edt(new, synonym) -> None:
+    wanted = _normalize_synonym(synonym)
+    items = new.xpath("synonym")
+    if not items:
+        if not any(wanted.values()):
+            return
+        name = new.xpath("name")[0]
+        lvl, nl = _indent_of(name), _nl_of(name)
+        el = etree.Element("synonym")
+        el.text = nl + lvl + "  "
+        key = etree.SubElement(el, "key")
+        key.text, key.tail = "ru", nl + lvl + "  "
+        val = etree.SubElement(el, "value")
+        val.tail = nl + lvl
+        cfg.place_after(name, el)
+        items = [el]
+    langs = [i.xpath("string(key)") for i in items]
+    if None in wanted:
+        wanted = {("ru" if "ru" in langs else langs[0]): wanted[None]}
+    template, prev, keep = items[0], None, []
+    for lang, text in wanted.items():
+        el = template if prev is None else copy.deepcopy(template)
+        if prev is not None:
+            cfg.place_after(prev, el)
+        el.xpath("key")[0].text = lang
+        el.xpath("value")[0].text = text
+        keep.append(el)
+        prev = el
+    cfg.remove_children(new, [i for i in new.xpath("synonym") if i not in keep])
+
+
+def _refuse_adopted_enum(path: Path, kind: str) -> None:
+    if kind != "EnumValue":
+        return
+    text = path.read_bytes().decode("utf-8-sig", errors="replace")
+    if "<objectBelonging>Adopted" in text or "<ObjectBelonging>Adopted" in text:
+        raise OpPreconditionError(
+            "значение в ЗАИМСТВОВАННОЕ перечисление расширением не добавляется: загрузка и проверка "
+            "конфигурации проходят, но в рантайме значения нет (платформа 8.3.27, режим совместимости "
+            "8.3.21). Новое значение — правкой основной конфигурации")
+
+
+def _indent_of(el) -> str:
+    """Отступ строки, с которой начинается элемент: хвост предыдущего соседа или текст родителя."""
+    prev = el.getprevious()
+    ws = prev.tail if prev is not None else el.getparent().text
+    return (ws or "\n").split("\n")[-1]
+
+
+def _nl_of(el) -> str:
+    """Перевод строки файла: CRLF выгрузки Конфигуратора живёт в пробельных узлах дерева как `\r\n`."""
+    prev = el.getprevious()
+    ws = (prev.tail if prev is not None else el.getparent().text) or ""
+    return "\r\n" if "\r" in ws else "\n"
+
+
+def _match_eol(new, nl: str) -> None:
+    """Образец из донора с другим переводом строки (CRLF ↔ LF) — к стилю целевого файла."""
+    for el in new.iter():
+        for attr in ("text", "tail"):
+            v = getattr(el, attr)
+            if v and not v.strip():
+                setattr(el, attr, v.replace("\r\n", "\n") if nl == "\n" else
+                        v.replace("\r\n", "\n").replace("\n", "\r\n"))
+
+
+def _append_first(scope, new) -> None:
+    """Первый элемент в пустой `<ChildObjects/>`: отступы — как у IDE, по отступу самого контейнера."""
+    lvl, nl = _indent_of(scope), _nl_of(scope)
+    scope.text = nl + lvl + "\t"
+    scope.append(new)
+    new.tail = nl + lvl
+
+
 # вид → (тег Конфигуратора (ns md), тег EDT, типизирован?)
 KINDS = {
     "Attribute": ("Attribute", "attributes", True),
@@ -88,12 +243,15 @@ KINDS = {
 }
 
 
-def add_child(object_path: Path, kind: str, name: str, synonym: str,
+def add_child(object_path: Path, kind: str, name: str, synonym: "str | dict[str, str]",
               type_ref: str | None = None, parent: str | None = None,
               donor: Path | None = None) -> None:
     """Добавить дочерний элемент. Если в объекте нет элемента-образца нужного
     вида, образец берётся из объекта-ДОНОРА `donor` (однотипного объекта той же
-    конфигурации) — так создание «с нуля» остаётся версия-корректным."""
+    конфигурации) — так создание «с нуля» остаётся версия-корректным.
+
+    `synonym` — текст (на основной язык образца: ru, если он есть) или {язык: текст};
+    других языков образца у нового элемента не будет."""
     if kind not in KINDS:
         raise OpPreconditionError(
             f"Неизвестный вид '{kind}'. Поддержаны: {', '.join(sorted(KINDS))}")
@@ -113,6 +271,7 @@ def add_child(object_path: Path, kind: str, name: str, synonym: str,
             raise OpPreconditionError(
                 "Донор поддержан только на корневом уровне (без --parent)")
 
+    _refuse_adopted_enum(object_path, kind)
     if is_mdo:
         _add_edt(object_path, edt_tag, name, synonym, tref, parent, donor)
     else:
@@ -181,10 +340,7 @@ def _add_configurator(path: Path, tag: str, name: str, synonym: str,
     elif donor is not None:
         sample = _cfg_donor_sample(donor, tag)  # образец из другого объекта
         kids = scope.xpath("*")
-        if not kids:
-            raise OpPreconditionError(
-                "Пустой ChildObjects — добавление первого элемента отдельная операция")
-        anchor = kids[-1]
+        anchor = kids[-1] if kids else None     # пустой ChildObjects — первый элемент
     else:
         raise OpPreconditionError(
             f"В области нет элемента-образца {tag} (задайте donor для создания с нуля)")
@@ -195,9 +351,10 @@ def _add_configurator(path: Path, tag: str, name: str, synonym: str,
     _reidentify_cfg(new, old_name, name)
     props = new.xpath("md:Properties", namespaces=cfg.NS)[0]
     props.xpath("md:Name", namespaces=cfg.NS)[0].text = name
-    for content in props.xpath("md:Synonym//v8:content", namespaces=cfg.NS):
-        content.text = synonym
+    _set_synonym_cfg(props, synonym)
     _clear_cfg_semantics(new, tag)
+    if KINDS_TYPED_CFG.get(tag):
+        _reset_cfg_behaviour(props)
 
     if type_ref is not None:
         type_els = props.xpath("md:Type", namespaces=cfg.NS)
@@ -212,7 +369,12 @@ def _add_configurator(path: Path, tag: str, name: str, synonym: str,
             namespaces=cfg.NS)
         cfg.remove_children(type_els[0], to_remove)
 
-    cfg.place_after(anchor, new)
+    if anchor is None:
+        _append_first(scope, new)
+    else:
+        cfg.place_after(anchor, new)
+    if donor is not None:
+        _match_eol(new, _nl_of(new))
     cfg.save(doc, path)
 
 
@@ -247,7 +409,7 @@ def _add_edt(path: Path, tag: str, name: str, synonym: str,
         if not kids:
             raise OpPreconditionError(
                 "Пустой контейнер — добавление первого элемента отдельная операция")
-        anchor = kids[-1]
+        anchor = kids[-1]       # в EDT у объекта всегда есть name — пустым корень не бывает
     else:
         raise OpPreconditionError(
             f"В области нет элемента-образца {tag} (задайте donor для создания с нуля)")
@@ -255,8 +417,9 @@ def _add_edt(path: Path, tag: str, name: str, synonym: str,
     new = copy.deepcopy(sample)
     _regen_uuids(new)  # свежие uuid всему поддереву (вложенные элементы тоже)
     new.xpath("name")[0].text = name
-    for value in new.xpath("synonym/value"):
-        value.text = synonym
+    _set_synonym_edt(new, synonym)
+    if KINDS_TYPED_EDT.get(tag):
+        _reset_edt_behaviour(new)
 
     if type_ref is not None:
         type_els = new.xpath("type")
@@ -269,4 +432,10 @@ def _add_edt(path: Path, tag: str, name: str, synonym: str,
         cfg.remove_children(type_els[0], to_remove)
 
     cfg.place_after(anchor, new)
+    if donor is not None:
+        _match_eol(new, _nl_of(new))
     cfg.save(doc, path)
+
+
+KINDS_TYPED_CFG = {c: t for c, _, t in KINDS.values()}
+KINDS_TYPED_EDT = {e: t for _, e, t in KINDS.values()}
