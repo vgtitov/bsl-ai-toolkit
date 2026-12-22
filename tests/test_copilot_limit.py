@@ -278,8 +278,9 @@ class _ModelPage:
     ("selector_label", "requested"),
     [("Auto, Model Selector", "auto"), ("GPT-5, Model Selector", "quick")],
 )
-def test_selector_suffix_accepts_current_and_other_model_labels(adapter, selector_label, requested):
+def test_selector_suffix_accepts_current_and_other_model_labels(adapter, monkeypatch, selector_label, requested):
     page = _ModelPage(["Quick response"], selector_label=selector_label)
+    monkeypatch.setattr(adapter, "_visible", lambda item: item.is_visible())
     adapter._select_model(page, requested)
     if requested == "auto":
         assert page.selector.clicks == 0
