@@ -129,6 +129,7 @@ _COPILOT_ERROR = {
     78: "некорректный AI_TOOLKIT_COPILOT_MODEL",
 }
 _COPILOT_MODE_NOTICE = re.compile(rb"(?m)^TOOLKIT_COPILOT_MODE:(think-deeper|quick)\r?$")
+_COPILOT_AUTO_ONLY_NOTICE = re.compile(rb"(?m)^TOOLKIT_COPILOT_MENU:AUTO_ONLY\r?$")
 
 
 def _copilot_failure(detail: str) -> None:
@@ -221,7 +222,10 @@ def copilot(prompt: str, files=()) -> str | None:
         print("⚠ Copilot: ответ оказался сообщением о лимите, следующее звено.", flush=True)
         return None
     if proc.returncode != 0:
-        _copilot_failure(_COPILOT_ERROR.get(proc.returncode, f"адаптер завершился с кодом {proc.returncode}"))
+        detail = _COPILOT_ERROR.get(proc.returncode, f"адаптер завершился с кодом {proc.returncode}")
+        if proc.returncode == 76 and _COPILOT_AUTO_ONLY_NOTICE.search(err or b""):
+            detail = "в меню Copilot доступен только Auto. Укажите Auto явно, если это ваш выбор"
+        _copilot_failure(detail)
         return None
     if not text.strip():
         _copilot_failure("адаптер не вернул ответ")
