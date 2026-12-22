@@ -1,6 +1,7 @@
 """Дневной лимит Copilot — не ответ: отдельный код выхода адаптера и переход к следующему звену цепочки."""
 import importlib.util
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -205,6 +206,166 @@ def test_explicit_copilot_mode_never_silently_substituted(adapter, monkeypatch):
         adapter._choose_model(None, "gpt-latest")
     assert attempted == ["gpt-latest"]
 
+
+# DISCIPLINE_ALLOW_TEST_EDIT: #130 covers the observed accessibility menu without a live Copilot session.
+class _MenuItem:
+    def __init__(self, label, visible=True, blocked=False):
+        self.label, self.visible, self.blocked, self.clicks = label, visible, blocked, 0
+        self.first = self
+
+    def wait_for(self, **_):
+        return None
+
+    def is_visible(self):
+        return self.visible
+
+    def click(self, **kwargs):
+        assert "force" not in kwargs
+        self.clicks += 1
+        if self.blocked:
+            raise RuntimeError("blocked")
+
+
+class _MenuItems:
+    def __init__(self, items):
+        self.items = items
+        self.first = items[0] if items else _MenuItem("missing", False)
+
+    def count(self):
+        return len(self.items)
+
+    def nth(self, index):
+        return self.items[index]
+
+
+class _Selector:
+    def __init__(self, label="GPT-5, Model Selector", expanded=True, blocked=False):
+        self.label, self.expanded, self.blocked, self.clicks = label, expanded, blocked, 0
+
+    def get_attribute(self, name, **_):
+        if name == "aria-label":
+            return self.label
+        return "true" if self.expanded else "false"
+
+    def click(self, **kwargs):
+        assert "force" not in kwargs
+        self.clicks += 1
+        if self.blocked:
+            raise RuntimeError("blocked")
+
+
+class _ModelPage:
+    def __init__(self, labels, *, selector_label="GPT-5, Model Selector", selector_expanded=True,
+                 selector_blocked=False, blocked_label=None):
+        self.selector = _Selector(selector_label, expanded=selector_expanded, blocked=selector_blocked)
+        self.items = [_MenuItem(label, blocked=label == blocked_label) for label in labels]
+        self.keyboard = type("Keys", (), {"press": lambda _self, _key: None})()
+
+    def get_by_role(self, role, name):
+        if role == "button":
+            assert name.search(self.selector.label)
+            return self.selector
+        assert role == "menuitem"
+        return next((item for item in self.items if name.search(item.label)), _MenuItem("missing", False))
+
+    def locator(self, _items, has_text=None):
+        if has_text is None:
+            return _MenuItems(self.items)
+        return _MenuItems([item for item in self.items if has_text.search(item.label)])
+
+
+@pytest.mark.parametrize(
+    ("selector_label", "requested"),
+    [("Auto, Model Selector", "auto"), ("GPT-5, Model Selector", "quick")],
+)
+def test_selector_suffix_accepts_current_and_other_model_labels(adapter, monkeypatch, selector_label, requested):
+    page = _ModelPage(["Quick response"], selector_label=selector_label)
+    monkeypatch.setattr(adapter, "_visible", lambda item: item.is_visible())
+    adapter._select_model(page, requested)
+    if requested == "auto":
+        assert page.selector.clicks == 0
+    else:
+        assert page.selector.clicks == 0 and page.items[0].clicks == 1
+
+
+def test_explicit_auto_returns_before_any_click_or_menu_query(adapter):
+    page = _ModelPage([], selector_label="Auto, Model Selector")
+    assert adapter._choose_model(page, "auto") == "auto"
+    assert page.selector.clicks == 0
+
+
+@pytest.mark.parametrize("labels, auto_only", [
+    (["Auto"], True),
+    (["Auto Decides how long to think"], True),
+    (["Auto", "Unrelated option"], False),
+])
+def test_exact_visible_menu_count_controls_auto_only_marker(adapter, monkeypatch, labels, auto_only):
+    page = _ModelPage(labels)
+    monkeypatch.setattr(adapter, "_visible", lambda item: item.visible)
+    with pytest.raises(adapter.ModelUnavailable) as error:
+        adapter._choose_model(page, "quick")
+    assert error.value.auto_only is auto_only
+    assert sum(item.clicks for item in page.items) == 0
+
+
+@pytest.mark.parametrize("labels, auto_only", [(["Auto"], True), (["Auto", "Unrelated option"], False)])
+def test_default_gpt_path_keeps_auto_only_semantics(adapter, monkeypatch, labels, auto_only):
+    page = _ModelPage(labels)
+    monkeypatch.setattr(adapter, "_visible", lambda item: item.visible)
+    with pytest.raises(adapter.ModelUnavailable) as error:
+        adapter._choose_model(page, None)
+    assert error.value.auto_only is auto_only
+    assert sum(item.clicks for item in page.items) == 0
+
+
+def test_present_named_request_clicks_its_item(adapter, monkeypatch):
+    page = _ModelPage(["Auto", "Quick response"])
+    monkeypatch.setattr(adapter, "_visible", lambda item: item.visible)
+    assert adapter._choose_model(page, "quick") == "quick"
+    assert page.items[1].clicks == 1 and page.items[0].clicks == 0
+
+
+def test_non_auto_unavailable_keeps_exit_76(adapter, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["copilot_adapter.py", "--model", "quick", "synthetic"])
+    monkeypatch.setattr(adapter, "ask", lambda *_args, **_kwargs: (_ for _ in ()).throw(adapter.ModelUnavailable("quick")))
+    assert adapter.main() == adapter.EXIT_MODEL == 76
+    assert "недоступен" in capsys.readouterr().err
+
+
+def test_obstructed_selector_is_not_model_absence_or_force_click(adapter):
+    page = _ModelPage(["Quick response"], selector_expanded=False, selector_blocked=True)
+    with pytest.raises(adapter.SelectorObstructed):
+        adapter._select_model(page, "quick")
+    assert page.selector.clicks == 1
+
+
+def test_obstructed_model_option_is_not_absent_or_force_clicked(adapter, monkeypatch):
+    page = _ModelPage(["Quick response"], blocked_label="Quick response")
+    monkeypatch.setattr(adapter, "_visible", lambda item: item.visible)
+    with pytest.raises(adapter.ModelOptionObstructed):
+        adapter._select_model(page, "quick")
+    assert page.items[0].clicks == 1
+
+
+def test_second_opinion_review_auto_only_exit_76_warns_without_accepting_payload(monkeypatch, tmp_path, capsys):
+    so = _load("second_opinion")
+    fake = tmp_path / "exit_76.py"
+    fake.write_text("import sys\nprint('fake-review-payload')\nprint('TOOLKIT_COPILOT_MENU:AUTO_ONLY', file=sys.stderr)\nprint('raw-adapter-detail', file=sys.stderr)\nsys.exit(76)\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / "a.txt").write_text("before\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"], check=True)
+    (repo / "a.txt").write_text("after\n", encoding="utf-8")
+    monkeypatch.setenv("AI_TOOLKIT_COPILOT_CMD", f'"{sys.executable}" "{fake}"')
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("AI_TOOLKIT_NOTRAIN", raising=False)
+    monkeypatch.setattr(so, "find_codex", lambda: None)
+    assert so.main(["review", "--repo", str(repo), "--base", "HEAD", "--risk", "low"]) == 2
+    output = capsys.readouterr()
+    assert "только Auto" in output.err
+    assert "fake-review-payload" not in output.out + output.err
+    assert "raw-adapter-detail" not in output.out + output.err
 
 def test_copilot_cli_accepts_env_without_requiring_command_override(adapter, monkeypatch, capsys):
     monkeypatch.setenv("AI_TOOLKIT_COPILOT_MODEL", "quick")
