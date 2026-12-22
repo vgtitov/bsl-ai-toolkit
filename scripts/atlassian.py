@@ -13,6 +13,7 @@
   python scripts/atlassian.py conf tree 123456700 --depth 2   # дерево раздела
   python scripts/atlassian.py conf search "критерии приёмки"
   python scripts/atlassian.py conf publish docs/page.md --parent 123456701
+                                    # строка из ![подпись](снимок.png) — картинка; файл грузится вложением
 
 Окружение (.env в CWD/корне репо подхватывается, уже установленное не перетирается):
   JIRA_URL / CONFLUENCE_URL          — базовые URL (https://jira.example.com)
@@ -26,9 +27,11 @@ import html as _html
 import json
 import os
 import re
+import stat
 import sys
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 # Windows-консоль по умолчанию cp1251 — печать '→'/'—'/кириллицы роняет скрипт. Принудительно UTF-8.
 for _s in (sys.stdout, sys.stderr):
@@ -230,11 +233,346 @@ def _inline(s: str) -> str:
     return "".join(out)
 
 
+_IMG = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+_IMG_LINE = re.compile(r"(?:\s*!\[[^\]]*\]\([^)\s]+\))+\s*")
+IMG_WIDTH = 320  # телефонный снимок в полный рост — читаемо и не на весь экран
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_IMAGE_BYTES = 64 * 1024 * 1024
+_IMAGE_SIGNATURES = {
+    ".png": lambda header: header.startswith(b"\x89PNG\r\n\x1a\n"),
+    ".jpg": lambda header: header.startswith(b"\xff\xd8\xff"),
+    ".jpeg": lambda header: header.startswith(b"\xff\xd8\xff"),
+    ".gif": lambda header: header.startswith((b"GIF87a", b"GIF89a")),
+    ".webp": lambda header: len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP",
+}
+
+
+def _is_url(src: str) -> bool:
+    return bool(re.match(r"https?://", src))
+
+
+def _windows_relative_image_path(src: str) -> Path:
+    import ntpath
+
+    if not isinstance(src, str) or not src or src.startswith(("/", "\\")):
+        raise SystemExit("недопустимый путь картинки")
+    if ntpath.isabs(src) or ntpath.splitdrive(src)[0] or ":" in src:
+        raise SystemExit("недопустимый путь картинки")
+    parts = src.replace("/", "\\").split("\\")
+    if any(not part or part in (".", "..") for part in parts):
+        raise SystemExit("недопустимый путь картинки")
+    return Path(*parts)
+
+
+def _windows_normalized_handle_path(path: str) -> str:
+    import ntpath
+
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\"):
+        path = path[4:]
+    normalized = ntpath.normpath(path)
+    if len(normalized) == 3 and normalized[1:] == ":\\":
+        return normalized
+    return normalized.rstrip("\\")
+
+
+def _windows_path_is_under(root: str, candidate: str) -> bool:
+    import ntpath
+
+    try:
+        root_path = _windows_normalized_handle_path(root)
+        candidate_path = _windows_normalized_handle_path(candidate)
+        root_drive, root_tail = ntpath.splitdrive(root_path)
+        candidate_drive, candidate_tail = ntpath.splitdrive(candidate_path)
+        if root_drive != candidate_drive:
+            return False
+        if root_tail == "\\":
+            return candidate_tail.startswith("\\")
+        prefix = root_tail.rstrip("\\") + "\\"
+        return candidate_tail == root_tail or candidate_tail.startswith(prefix)
+    except ValueError:
+        return False
+
+
+def _open_local_image_windows(document_dir: Path, relative: Path, src: str) -> tuple[int, str]:
+    relative = _windows_relative_image_path(src)
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+    except (ImportError, AttributeError) as error:
+        raise SystemExit("безопасное открытие локальной картинки недоступно на этой платформе") from error
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except AttributeError as error:
+        raise SystemExit("безопасное открытие локальной картинки недоступно на этой платформе") from error
+
+    class _FileInfo(ctypes.Structure):
+        _fields_ = [
+            ("file_attributes", wintypes.DWORD),
+            ("creation_time_low", wintypes.DWORD), ("creation_time_high", wintypes.DWORD),
+            ("last_access_low", wintypes.DWORD), ("last_access_high", wintypes.DWORD),
+            ("last_write_low", wintypes.DWORD), ("last_write_high", wintypes.DWORD),
+            ("volume_serial", wintypes.DWORD),
+            ("file_size_high", wintypes.DWORD), ("file_size_low", wintypes.DWORD),
+            ("number_of_links", wintypes.DWORD),
+            ("file_index_high", wintypes.DWORD), ("file_index_low", wintypes.DWORD),
+        ]
+
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                     ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetFileType.argtypes = [ctypes.c_void_p]
+    kernel32.GetFileType.restype = wintypes.DWORD
+    kernel32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.POINTER(_FileInfo)]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR,
+                                                   wintypes.DWORD, wintypes.DWORD]
+    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_READ_WRITE = 0x00000003
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_TYPE_DISK = 0x0001
+
+    def create(path: Path, flags: int):
+        handle = kernel32.CreateFileW(str(path), GENERIC_READ, FILE_SHARE_READ_WRITE, None,
+                                      OPEN_EXISTING, flags, None)
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            raise SystemExit(f"нет файла картинки: {src}")
+        return handle
+
+    def close(handle) -> None:
+        if handle:
+            kernel32.CloseHandle(handle)
+
+    def info(handle) -> tuple[int, tuple[int, int, int]]:
+        if kernel32.GetFileType(handle) != FILE_TYPE_DISK:
+            raise SystemExit(f"нет файла картинки: {src}")
+        details = _FileInfo()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(details)):
+            raise SystemExit("безопасное открытие локальной картинки недоступно на этой платформе")
+        return details.file_attributes, (details.volume_serial, details.file_index_high, details.file_index_low)
+
+    def final_path(handle) -> str:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+        if not length or length >= len(buffer):
+            raise SystemExit("безопасное открытие локальной картинки недоступно на этой платформе")
+        return buffer.value
+
+    root_handle = create(document_dir, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+    try:
+        root_attributes, root_identity = info(root_handle)
+        if not root_attributes & FILE_ATTRIBUTE_DIRECTORY or root_attributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise SystemExit("каталог документа недоступен")
+        root_path = final_path(root_handle)
+        root_attributes_again, root_identity_again = info(root_handle)
+        if (root_attributes_again != root_attributes or root_identity_again != root_identity
+                or _windows_normalized_handle_path(final_path(root_handle))
+                != _windows_normalized_handle_path(root_path)):
+            raise SystemExit("каталог документа недоступен")
+        current = document_dir
+        for part in relative.parts:
+            current /= part
+            try:
+                details = os.lstat(current)
+            except OSError as error:
+                raise SystemExit(f"нет файла картинки: {src}") from error
+            if stat.S_ISLNK(details.st_mode) or getattr(details, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                raise SystemExit(f"символическая ссылка в пути картинки: {src}")
+
+        handle = create(document_dir / relative, FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL)
+        try:
+            attributes, _ = info(handle)
+            if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+                raise SystemExit(f"нет файла картинки: {src}")
+            resolved = final_path(handle)
+            root_attributes_after, root_identity_after = info(root_handle)
+            root_path_after = final_path(root_handle)
+            if (root_attributes_after != root_attributes or root_identity_after != root_identity
+                    or _windows_normalized_handle_path(root_path_after)
+                    != _windows_normalized_handle_path(root_path)
+                    or not _windows_path_is_under(root_path_after, resolved)):
+                raise SystemExit(f"картинка вне каталога документа: {src}")
+            try:
+                fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            except OSError as error:
+                raise SystemExit("безопасное открытие локальной картинки недоступно на этой платформе") from error
+            handle = None
+            return fd, resolved
+        finally:
+            close(handle)
+    finally:
+        close(root_handle)
+
+
+def _open_local_image(document_dir: Path, candidate: Path, relative: Path, src: str) -> int:
+    if os.name == "nt":
+        fd, _ = _open_local_image_windows(document_dir, relative, src)
+        return fd
+    if os.name != "posix":
+        raise SystemExit("безопасное открытие локальной картинки недоступно на этой платформе")
+    directory_flag = getattr(os, "O_DIRECTORY", None)
+    nofollow_flag = getattr(os, "O_NOFOLLOW", None)
+    nonblock_flag = getattr(os, "O_NONBLOCK", None)
+    if (directory_flag is None or nofollow_flag is None or nonblock_flag is None
+            or os.open not in getattr(os, "supports_dir_fd", ())):
+        raise SystemExit("безопасное открытие локальной картинки недоступно на этой платформе")
+    if not stat.S_ISREG(os.lstat(candidate).st_mode):
+        raise SystemExit(f"нет файла картинки: {src}")
+    root_fd = None
+    current_fd = None
+    try:
+        root_fd = os.open(document_dir, os.O_RDONLY | directory_flag | nofollow_flag)
+        current_fd = root_fd
+        for part in relative.parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | directory_flag | nofollow_flag, dir_fd=current_fd)
+            if current_fd != root_fd:
+                os.close(current_fd)
+            current_fd = next_fd
+        fd = os.open(relative.parts[-1], os.O_RDONLY | nonblock_flag | nofollow_flag, dir_fd=current_fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise SystemExit(f"нет файла картинки: {src}")
+        return fd
+    except OSError as error:
+        raise SystemExit(f"нет файла картинки: {src}") from error
+    finally:
+        if current_fd is not None and current_fd != root_fd:
+            os.close(current_fd)
+        if root_fd is not None:
+            os.close(root_fd)
+
+
+def _local_image_snapshot(document_dir: Path, src: str, remaining_bytes: int) -> tuple[str, bytes, str]:
+    if remaining_bytes <= 0:
+        raise SystemExit("общий размер картинок превышает лимит")
+    if os.name == "nt":
+        relative = _windows_relative_image_path(src)
+        check = _IMAGE_SIGNATURES.get(relative.suffix.lower())
+        if check is None:
+            raise SystemExit(f"неподдерживаемый тип изображения: {src}")
+        read_limit = min(MAX_IMAGE_BYTES, remaining_bytes)
+        fd = None
+        try:
+            fd, image_path = _open_local_image_windows(document_dir, relative, src)
+            with os.fdopen(fd, "rb") as stream:
+                fd = None
+                data = stream.read(read_limit + 1)
+        except OSError as error:
+            raise SystemExit(f"нет файла картинки: {src}") from error
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if len(data) > read_limit:
+            if remaining_bytes <= MAX_IMAGE_BYTES:
+                raise SystemExit("общий размер картинок превышает лимит")
+            raise SystemExit(f"размер картинки превышает лимит: {src}")
+        if not check(data[:12]):
+            raise SystemExit(f"неверный тип изображения: {src}")
+        return os.path.basename(src), data, image_path
+    candidate = document_dir / src
+    try:
+        relative = candidate.relative_to(document_dir)
+    except ValueError:
+        relative = None
+    if relative is not None:
+        current = document_dir
+        for part in relative.parts:
+            current /= part
+            if current.is_symlink():
+                raise SystemExit(f"символическая ссылка в пути картинки: {src}")
+    try:
+        image = candidate.resolve(strict=True)
+    except OSError as error:
+        raise SystemExit(f"нет файла картинки: {src}") from error
+    try:
+        image.relative_to(document_dir)
+    except ValueError as error:
+        raise SystemExit(f"картинка вне каталога документа: {src}") from error
+    check = _IMAGE_SIGNATURES.get(image.suffix.lower())
+    if check is None:
+        raise SystemExit(f"неподдерживаемый тип изображения: {src}")
+    if relative is None or any(part in (".", "..") for part in relative.parts):
+        raise SystemExit(f"картинка вне каталога документа: {src}")
+    read_limit = min(MAX_IMAGE_BYTES, remaining_bytes)
+    fd = None
+    try:
+        fd = _open_local_image(document_dir, candidate, relative, src)
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            data = stream.read(read_limit + 1)
+    except OSError as error:
+        raise SystemExit(f"нет файла картинки: {src}") from error
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(data) > read_limit:
+        if remaining_bytes <= MAX_IMAGE_BYTES:
+            raise SystemExit("общий размер картинок превышает лимит")
+        raise SystemExit(f"размер картинки превышает лимит: {src}")
+    if not check(data[:12]):
+        raise SystemExit(f"неверный тип изображения: {src}")
+    return os.path.basename(src), data, str(image)
+
+
+def md_images(md: str) -> list[str]:
+    """Локальные картинки страницы (пути как в md): строки, состоящие только из ![подпись](файл)."""
+    out = []
+    for ln in md.splitlines():
+        if _IMG_LINE.fullmatch(ln):
+            out += [src for _, src in _IMG.findall(ln) if not _is_url(src) and src not in out]
+    return out
+
+
+def _image(alt: str, src: str) -> str:
+    ref = (f'<ri:url ri:value="{_html.escape(src, quote=True)}"/>' if _is_url(src)
+           else f'<ri:attachment ri:filename="{_html.escape(os.path.basename(src), quote=True)}"/>')
+    return f'<ac:image ac:width="{IMG_WIDTH}" ac:alt="{_html.escape(alt, quote=True)}">{ref}</ac:image>'
+
+
+def _anchor(name: str) -> str:
+    return f'<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">{name}</ac:parameter></ac:structured-macro>'
+
+
+def _toc(lines: list[str]) -> str:
+    """Оглавление из заголовков ## и ### (### — вложенным списком); метки toc-N ставит md_to_storage над заголовками."""
+    heads = [(3 if x.startswith("### ") else 2, x.split(" ", 1)[1].strip()) for x in lines if x.startswith(("## ", "### "))]
+    out, open3 = ["<ul>"], False
+    for n, (lvl, text) in enumerate(heads, 1):
+        plain = re.sub(r"[*`]", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text))
+        link = (f'<ac:link ac:anchor="toc-{n}"><ac:plain-text-link-body><![CDATA[{plain}]]>'
+                f'</ac:plain-text-link-body></ac:link>')
+        if lvl == 3 and not open3:
+            out[-1] = out[-1].removesuffix("</li>")
+            out.append("<ul>"); open3 = True
+        elif lvl == 2 and open3:
+            out.append("</ul></li>"); open3 = False
+        out.append(f"<li>{link}</li>")
+    if open3:
+        out.append("</ul></li>")
+    out.append("</ul>")
+    return "".join(out)
+
+
 def md_to_storage(md: str) -> str:
     """Простой markdown → Confluence storage XHTML: ##/###, **bold**, `код`,
-    [ссылки](url), - и 1. списки, | таблицы, абзацы. `# титул` пропускается."""
+    [ссылки](url), [TOC] — оглавление, - и 1. списки, | таблицы, > цитаты, абзацы. `# титул` пропускается.
+    Строка только из картинок `![подпись](файл.png)` — картинки в ряд: локальный файл — вложение страницы
+    (грузит conf publish), http(s) — внешний адрес."""
     lines = md.splitlines()
     out, i = [], 0
+    toc, n_h = any(x.strip() == "[TOC]" for x in lines), 0
     while i < len(lines):
         ln = lines[i]
         if not ln.strip():
@@ -243,12 +581,17 @@ def md_to_storage(md: str) -> str:
         if ln.startswith("# "):
             i += 1
             continue
-        if ln.startswith("### "):
-            out.append(f"<h3>{_inline(ln[4:].strip())}</h3>")
+        if ln.strip() == "[TOC]":  # оглавление: ссылки на метки над заголовками ## и ### (не макрос toc —
+            # тот ведёт ровно на заголовок, и его закрывает закреплённая шапка Confluence)
+            out.append(_toc(lines))
             i += 1
             continue
-        if ln.startswith("## "):
-            out.append(f"<h2>{_inline(ln[3:].strip())}</h2>")
+        if ln.startswith("### ") or ln.startswith("## "):
+            lvl = 3 if ln.startswith("### ") else 2
+            if toc:  # метка — отдельной строкой над заголовком: по ссылке заголовок встаёт ниже шапки
+                n_h += 1
+                out.append(f'<p>{_anchor(f"toc-{n_h}")}</p>')
+            out.append(f"<h{lvl}>{_inline(ln[lvl + 1:].strip())}</h{lvl}>")
             i += 1
             continue
         if ln.strip().startswith("|"):
@@ -264,6 +607,13 @@ def md_to_storage(md: str) -> str:
                 body.append("<tr>" + "".join(f"<{tag}>{_inline(c)}</{tag}>" for c in cells) + "</tr>")
             out.append("<table><tbody>" + "".join(body) + "</tbody></table>")
             continue
+        if ln.startswith(">"):  # цитата: подряд идущие строки «> …» — один блок, строки через перенос
+            block = []
+            while i < len(lines) and lines[i].startswith(">"):
+                block.append(_inline(lines[i][1:].strip()))
+                i += 1
+            out.append("<blockquote><p>" + "<br/>".join(block) + "</p></blockquote>")
+            continue
         if re.match(r"^\s*[-*] ", ln):
             items = []
             while i < len(lines) and re.match(r"^\s*[-*] ", lines[i]):
@@ -278,9 +628,34 @@ def md_to_storage(md: str) -> str:
                 i += 1
             out.append("<ol>" + "".join(items) + "</ol>")
             continue
+        if _IMG_LINE.fullmatch(ln):
+            out.append("<p>" + " ".join(_image(a, src) for a, src in _IMG.findall(ln)) + "</p>")
+            i += 1
+            continue
         out.append(f"<p>{_inline(ln.strip())}</p>")
         i += 1
     return "".join(out)
+
+
+def _validate_attachment_name(name: str) -> None:
+    if (not name or "/" in name or "\\" in name
+            or any(ord(char) < 0x20 or ord(char) == 0x7F or char == '"' for char in name)):
+        raise ValueError("недопустимое имя вложения")
+
+
+def _upload(pid: str, name: str, data: bytes) -> str:
+    """Вложение страницы: есть с таким именем — новая версия, нет — новое. Возвращает «added»/«updated»."""
+    _validate_attachment_name(name)
+    q = urllib.parse.urlencode({"filename": name})
+    hit = _req("CONFLUENCE", f"/rest/api/content/{pid}/child/attachment?{q}").get("results") or []
+    url = _base("CONFLUENCE") + f"/rest/api/content/{pid}/child/attachment" + (f"/{hit[0]['id']}/data" if hit else "")
+    b = "----atl" + os.urandom(8).hex()
+    body = (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{name}"; filename*=UTF-8\'\'{urllib.parse.quote(name)}\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{b}--\r\n".encode()
+    hdrs = {**_headers("CONFLUENCE"), "X-Atlassian-Token": "no-check", "Content-Type": f"multipart/form-data; boundary={b}"}
+    with urllib.request.urlopen(urllib.request.Request(url, data=body, method="POST", headers=hdrs), timeout=120):
+        pass
+    return "updated" if hit else "added"
 
 
 def _space_titles(space: str, cap: int = 1000) -> list[str]:
@@ -316,13 +691,29 @@ def conf_structure(ref: str) -> int:
 
 
 def conf_publish(path: str, parent: str, title: str | None, dry: bool, linkify: bool = True) -> int:
-    md = open(path, encoding="utf-8").read()
+    document = Path(path).resolve(strict=True)
+    md = document.read_text(encoding="utf-8")
     if not title:
         m = re.search(r"^# (.+)$", md, re.M)
         title = m.group(1).strip() if m else os.path.splitext(os.path.basename(path))[0]
     storage = md_to_storage(md)
+    base_dir = document.parent
+    images = []
+    remaining_bytes = MAX_TOTAL_IMAGE_BYTES
+    sources = md_images(md)
+    for src in sources:
+        _validate_attachment_name(os.path.basename(src))
+    for src in sources:
+        snapshot = _local_image_snapshot(base_dir, src, remaining_bytes)
+        images.append(snapshot)
+        remaining_bytes -= len(snapshot[1])
+    names = [name for name, _, _ in images]
+    if len(set(names)) != len(names):
+        raise SystemExit("у картинок совпадают имена файлов — вложения страницы различаются только по имени")
     if dry:
         print(f"TITLE: {title}\n{storage}")
+        for _, _, image_path in images:
+            print(f"вложение: {image_path}")
         return 0
     parent_id = conf_page_id(parent)
     space = (_req("CONFLUENCE", f"/rest/api/content/{parent_id}?expand=space").get("space") or {}).get("key")
@@ -337,8 +728,13 @@ def conf_publish(path: str, parent: str, title: str | None, dry: bool, linkify: 
             print(f"! страница «{u}» не найдена в пространстве {space}: название осталось текстом")
     q = urllib.parse.urlencode({"cql": f'space = "{space}" and title = "{title}"', "limit": "1"})
     hit = _req("CONFLUENCE", f"/rest/api/content/search?{q}").get("results") or []
+    def attach(pid):
+        for name, data, _ in images:
+            print(f"вложение {_upload(pid, name, data)}: {name}")
+
     if hit:
         pid = hit[0]["id"]
+        attach(pid)  # сначала файлы: оборвётся загрузка — текст страницы останется прежним, без ссылок в пустоту
         ver = (_req("CONFLUENCE", f"/rest/api/content/{pid}?expand=version").get("version") or {}).get("number", 0) + 1
         _req("CONFLUENCE", f"/rest/api/content/{pid}", method="PUT", payload={
             "id": pid, "type": "page", "title": title, "version": {"number": ver},
@@ -349,7 +745,13 @@ def conf_publish(path: str, parent: str, title: str | None, dry: bool, linkify: 
             "type": "page", "title": title, "space": {"key": space},
             "ancestors": [{"id": int(parent_id)}],
             "body": {"storage": {"value": storage, "representation": "storage"}}})
-        print(f"created: {title} id={d.get('id')}")
+        pid = d.get("id")
+        print(f"created: {title} id={pid}")
+        try:  # новой странице вложения можно дать только после создания
+            attach(pid)
+        except Exception:
+            print(f"! страница создана, но не все картинки загружены — повторите conf publish: догрузит недостающие")
+            raise
     import structure_check
     res = structure_check.analyze(title, _child_titles(parent_id))
     if res["verdict"] != "не трогать":
