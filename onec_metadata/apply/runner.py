@@ -63,9 +63,13 @@ class RunnerLike(Protocol):
 
 # Путь к 1cv8.exe. Настраивается через env ONEC_1CV8_BIN или аргумент bin=... командных
 # функций. Дефолт — типовой путь; конкретную версию платформы задаёт организация.
-DEFAULT_BIN = os.environ.get(
-    "ONEC_1CV8_BIN",
-    r"C:\Program Files\1cv8\8.3.25.1445\bin\1cv8.exe")
+DEFAULT_BIN = r"C:\Program Files\1cv8\8.3.25.1445\bin\1cv8.exe"
+
+
+def _bin(bin: str | None) -> str:
+    """env читаем в момент вызова: onec_verify выставляет ONEC_1CV8_BIN (из --bin) уже
+    после импорта модуля, и значение, снятое при импорте, его игнорировало."""
+    return bin or os.environ.get("ONEC_1CV8_BIN") or DEFAULT_BIN
 
 
 class Runner:
@@ -265,7 +269,7 @@ def enterprise_cmd(ib: str, user: str, pwd: str, execute_epf: str,
     check_cmd_safe(user, "логин")
     check_cmd_safe(c_param, "параметр /C")
     return " ".join([
-        f'"{bin or DEFAULT_BIN}" ENTERPRISE',
+        f'"{_bin(bin)}" ENTERPRISE',
         conn_arg(ib),
         f'/N"{user}"',
         pass_arg(pwd),
@@ -281,7 +285,7 @@ def designer_cmd(ib: str, user: str, pwd: str, action: str,
     check_cmd_safe(user, "логин")
     quoted = " ".join(quote_arg(a) for a in args)
     parts = [
-        f'"{bin or DEFAULT_BIN}" DESIGNER',
+        f'"{_bin(bin)}" DESIGNER',
         conn_arg(ib),
         f'/N"{user}"',
         pass_arg(pwd),
