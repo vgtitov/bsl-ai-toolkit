@@ -12,6 +12,8 @@
            модуля; основная конфигурация — --extended-modules-check, отключить —
            --no-extended-modules-check)
   smoke  — ступень 2: серверный BSL-сценарий на реальных данных, вердикт по файлу
+  epf    — внешние обработки в справочнике БСП «Дополнительные отчёты и обработки»:
+           list / fetch / update по базе (через смоук-раннер), dump / diff локально
 
 Транспорт выбирается сам: без `--host` платформа берётся на ЭТОЙ машине
 (`LocalRunner`), с `--host <алиас ssh>` — на сервере 1С. База: существующий
@@ -25,6 +27,9 @@
 Примеры:
   onec_verify.py check --base "srv\\ERP_Test" --ext ai_debug --contour ERP_TEST
   onec_verify.py smoke --base "D:\\bases\\erp" --scenario scen.bsl --deploy
+  onec_verify.py epf fetch --base "srv\\ERP_Test" --host app --contour ERP_TEST --object МояОбработка
+  onec_verify.py epf update --base "srv\\ERP_Test" --host app --contour ERP_TEST --epf new.epf
+  onec_verify.py epf diff old.epf new.epf
 """
 import argparse
 import os
@@ -137,6 +142,27 @@ def build_parser():
                    help="маска строк соединения, РЕГУЛЯРНОЕ выражение (glob-вид платформа "
                         "игнорирует); .* — все базы машины (умолч.), .*_PP.* — только препроды")
     p.add_argument("--base", help="проверить конкретную базу против масок")
+
+    e = sub.add_parser("epf", help="внешние обработки БСП: list/fetch/update по базе, dump/diff локально",
+                       description="list/fetch/update идут серверным сценарием через смоук-раннер (те же "
+                                   "--base/--host/--contour/--bin, что у smoke); dump/diff — локальной платформой, "
+                                   "пустая файловая ИБ создаётся при первом запуске.")
+    e.add_argument("action", choices=["list", "fetch", "dump", "diff", "update"])
+    e.add_argument("paths", nargs="*", help="dump: файл.epf [каталог]; diff: старый.epf новый.epf")
+    e.add_argument("--base", help="каталог файловой ИБ или сервер\\база (list/fetch/update)")
+    e.add_argument("--host", help="алиас ssh сервера 1С; без него — платформа этой машины")
+    e.add_argument("--contour", help="ключ учётки ONEC_IB_USER_/ONEC_IB_PASS_<КЛЮЧ>")
+    e.add_argument("--bin", help="путь к 1cv8(.exe) той же версии, что сервер 1С")
+    e.add_argument("--workdir", help="рабочий каталог для раннера/логов/результата")
+    e.add_argument("--deploy", action="store_true", help="пересобрать смоук-раннер перед прогоном")
+    e.add_argument("--timeout", type=int, default=900, help="таймаут сеанса, сек (умолч. 900)")
+    e.add_argument("--filter", default="", help="list: подстрока имени объекта, наименования или файла")
+    e.add_argument("--object", help="ИмяОбъекта в справочнике (fetch; update — по умолчанию из самого файла)")
+    e.add_argument("--out", help="fetch: куда сохранить файл")
+    e.add_argument("--epf", help="update: новый файл .epf/.erf")
+    e.add_argument("--file-name", help="update: ИмяФайла в карточке (умолч. имя --epf; при возврате из бэкапа "
+                                       "укажи прежнее)")
+    e.add_argument("--backup-dir", help="update: куда положить прежнюю версию (умолч. ./epf_backups/<база>)")
     return ap
 
 
@@ -228,6 +254,137 @@ def _serve(a):
         sa.stop(proc)
 
 
+def _local_bin() -> str:
+    """Платформа этой машины для dump/diff: --bin в epf — путь на сервере 1С, если задан --host."""
+    env = os.environ.get("ONEC_LOCAL_1CV8_BIN")
+    if env:
+        return env
+    import detect_tools
+    root = detect_tools.find_platform()
+    if not root:
+        raise SystemExit("dump/diff: платформа 1С на этой машине не найдена — задай ONEC_LOCAL_1CV8_BIN")
+    return str(root / "bin" / ("1cv8.exe" if os.name == "nt" else "1cv8"))
+
+
+def epf_dump(epf: Path, dst: Path, work: Path) -> Path:
+    """Разобрать .epf/.erf в XML локальной платформой; пустая файловая ИБ — в work, создаётся один раз."""
+    import subprocess
+    from onec_metadata.apply.external import dump_external
+    from onec_metadata.apply.runner import make_runner
+    bin_ = _local_bin()
+    ib = work / "ib"
+    if not (ib / "1Cv8.1CD").exists():
+        work.mkdir(parents=True, exist_ok=True)
+        # File= без кавычек и отдельным аргументом: кавычки внутри элемента списка Python экранирует как \",
+        # и 1С отвечает «Неверные параметры соединения»
+        r = subprocess.run([bin_, "CREATEINFOBASE", f"File={ib}", "/DisableStartupDialogs", "/DisableStartupMessages",
+                            "/Out", str(work / "create.log")], capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            raise SystemExit(f"CREATEINFOBASE rc={r.returncode}: "
+                             f"{(work / 'create.log').read_text(encoding='utf-8-sig', errors='replace')}")
+    dst.mkdir(parents=True, exist_ok=True)
+    saved = os.environ.get("ONEC_1CV8_BIN")
+    os.environ["ONEC_1CV8_BIN"] = bin_
+    try:
+        dump_external(make_runner(None), str(ib), "", "", epf=str(epf), dst_dir=str(dst), log=str(work / "dump.log"))
+    finally:
+        if saved is None:
+            os.environ.pop("ONEC_1CV8_BIN", None)
+        else:
+            os.environ["ONEC_1CV8_BIN"] = saved
+    if not any(dst.rglob("*.xml")):
+        raise SystemExit(f"разбор {epf} не дал XML: {(work / 'dump.log').read_text(encoding='utf-8-sig', errors='replace')}")
+    return dst
+
+
+def epf_object_name(src: Path) -> str:
+    """ИмяОбъекта разобранной обработки — имя единственного корневого XML."""
+    roots = list(src.glob("*.xml"))
+    if len(roots) != 1:
+        raise SystemExit(f"в {src} не один корневой XML: {[p.name for p in roots]}")
+    return roots[0].stem
+
+
+def _epf(a):
+    import hashlib
+    import subprocess
+    from datetime import datetime
+    stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+    local_work = Path(default_workdir(None)) / "epf"
+
+    if a.action == "dump":
+        if not a.paths:
+            raise SystemExit("epf dump файл.epf [каталог]")
+        epf = Path(a.paths[0]).resolve()
+        dst = epf_dump(epf, Path(a.paths[1] if len(a.paths) > 1 else epf.with_suffix("")).resolve(), local_work)
+        print(f"[ok] {dst} (объект {epf_object_name(dst)})")
+        return
+    if a.action == "diff":
+        if len(a.paths) != 2:
+            raise SystemExit("epf diff старый.epf новый.epf")
+        d = local_work / f"diff_{stamp}"
+        epf_dump(Path(a.paths[0]).resolve(), d / "old", local_work)
+        epf_dump(Path(a.paths[1]).resolve(), d / "new", local_work)
+        st = subprocess.run(["git", "diff", "--no-index", "--stat", "--", str(d / "old"), str(d / "new")],
+                            capture_output=True, text=True, encoding="utf-8")
+        if st.returncode not in (0, 1):   # 1 — есть отличия; иное — сбой git, а не «отличий нет»
+            raise SystemExit(f"git diff rc={st.returncode}: {st.stderr.strip()}")
+        print(st.stdout or "[ok] отличий нет")
+        if st.stdout:
+            subprocess.run(["git", "--no-pager", "diff", "--no-index", "--", str(d / "old"), str(d / "new")])
+        return
+
+    if not a.base:
+        raise SystemExit(f"epf {a.action}: нужен --base")
+    os.environ["ONEC_1CV8_BIN"] = resolve_bin(a.bin)
+    from designer_sync import resolve_cred
+    from onec_metadata.apply import bsp
+    from onec_metadata.apply import smoke as smoke_mod
+    from onec_metadata.apply.dumpload import ApplyError
+    from onec_metadata.apply.runner import make_runner
+
+    user, pwd = resolve_cred("IB", a.contour)
+    r = make_runner(a.host)
+    workdir = a.workdir or default_workdir(a.host)
+    r.makedirs(workdir)
+    epf = f"{workdir}\\СмоукРаннер.epf"
+    if a.deploy:
+        epf = smoke_mod.deploy_smoke_runner(r, a.base, user, pwd, workdir=workdir)
+        print(f"[ok] раннер собран: {epf}")
+    kw = dict(epf=epf, workdir=workdir, timeout=a.timeout)
+    try:
+        if a.action == "list":
+            rows = bsp.list_external(r, a.base, user, pwd, flt=a.filter, **kw)
+            for row in rows:
+                print(" | ".join(row.get(f, "") for f in bsp.LIST_FIELDS))
+            print(f"[ok] элементов: {len(rows)}")
+        elif a.action == "fetch":
+            if not a.object:
+                raise SystemExit("epf fetch: нужен --object ИмяОбъекта")
+            data = bsp.fetch_external(r, a.base, user, pwd, object_name=a.object, **kw)
+            out = Path(a.out or f"{a.object}_{stamp}.epf")
+            out.write_bytes(data)
+            print(f"[ok] {out} {len(data)} байт sha256={hashlib.sha256(data).hexdigest()}")
+        else:
+            if not a.epf:
+                raise SystemExit("epf update: нужен --epf новый.epf")
+            new = Path(a.epf).resolve()
+            name = a.object or epf_object_name(epf_dump(new, local_work / f"new_{stamp}", local_work))
+            key = (a.contour or a.base).replace("\\", "_").upper()
+            backup = Path(a.backup_dir or Path("epf_backups") / key) / f"{name}_{stamp}{new.suffix}"
+            res = bsp.update_external(r, a.base, user, pwd, data=new.read_bytes(), object_name=name,
+                                      file_name=a.file_name or new.name, is_report=new.suffix.lower() == ".erf",
+                                      backup=backup.resolve(), **kw)
+            print(f"бэкап прежней версии: {res.backup}")
+            if not res.changed:
+                print("[ok] в базе уже этот файл (sha256 совпал) — ничего не записано")
+            else:
+                print(res.report)
+                print(f"[ok] обновлено, sha256 в базе совпал с файлом: {res.sha256}")
+    except ApplyError as err:
+        raise SystemExit(str(err)) from None
+
+
 def main(argv=None):
     try:
         from onec_ops_mcp import load_dotenv_defaults
@@ -243,6 +400,8 @@ def main(argv=None):
         return _protection(a)
     if a.cmd == "serve":
         return _serve(a)
+    if a.cmd == "epf":
+        return _epf(a)
 
     os.environ["ONEC_1CV8_BIN"] = resolve_bin(a.bin)
     from designer_sync import resolve_cred
