@@ -172,9 +172,12 @@ def _type_id(root: Path, source: str) -> str:
 
 
 def order_sources(root: Path, fmt: str, sources: list[str]) -> list[str]:
-    """Конфигуратор хранит источники подписки по возрастанию TypeId (строкой): так их выгружает платформа
-    (проверено загрузкой и выгрузкой ibcmd 8.3.27). EDT — в порядке добавления."""
-    return sorted(sources, key=lambda s: _type_id(root, s)) if fmt == "cfg" else sources
+    """Конфигуратор хранит источники подписки как платформа: сначала типы (`v8:Type`), потом определяемые типы
+    (`v8:TypeSet`), внутри каждой группы — по возрастанию TypeId строкой (проверено загрузкой и выгрузкой ibcmd
+    8.3.27: порядок добавления и имена не влияют). EDT — в порядке добавления."""
+    if fmt != "cfg":
+        return sources
+    return sorted(sources, key=lambda s: (s.startswith("DefinedType."), _type_id(root, s)))
 
 
 def _sources_edt(sources: list[str]) -> str:

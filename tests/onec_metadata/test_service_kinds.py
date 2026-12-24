@@ -335,10 +335,8 @@ def test_adopt_service_kinds(tmp_path, fmt, kind):
 
 # ---------- выгрузка платформы ----------
 
-def test_cfg_output_equals_platform_export(tmp_path):
-    """Эталон `platform_cfg` — выгрузка платформы (ibcmd 8.3.27.1606 `config import` → `config check` →
-    `config export`) проекта, который собрал движок. Повторная сборка движком должна совпасть с ней байт в байт,
-    кроме uuid."""
+def platform_project(tmp_path):
+    """Проект Конфигуратора с теми же объектами, что в прогоне, давшем эталон `platform_cfg`."""
     src = project(tmp_path, "cfg")
     obj.add(src, "Document", "Заказ", {"ru": "Заказ"})
     obj.add(src, "CommonModule", "ОбработчикиСобытий", {"ru": "Обработчики событий"}, context="server")
@@ -346,6 +344,36 @@ def test_cfg_output_equals_platform_export(tmp_path):
     bsl.parent.mkdir(parents=True, exist_ok=True)
     bsl.write_text("Процедура ЗаказПриЗаписи(Источник, Отказ) Экспорт\nКонецПроцедуры\n\n"
                    "Процедура ВыгрузкаОстатков() Экспорт\nКонецПроцедуры\n", encoding="utf-8-sig")
+    return src
+
+
+def test_cfg_defined_type_sources_order_equals_platform_export(tmp_path):
+    """Эталон `СОпределяемым.xml` — выгрузка платформы (ibcmd 8.3.27.1606) подписки с тремя определяемыми типами
+    вперемешку с обычными: сначала `v8:Type`, потом `v8:TypeSet`, в каждой группе — по TypeId, а не по имени
+    (Я, М, А) и не в порядке добавления. TypeId объектов — из той же выгрузки."""
+    src = platform_project(tmp_path)
+    obj.add(src, "Document", "Акт", {"ru": "Акт"})
+    obj.add(src, "Catalog", "Товары", {"ru": "Товары"})
+    set_type_id(src, "DocumentObject.Акт", "b5af9d82-1c37-4c57-bd60-5c63d3dbeee9")
+    set_type_id(src, "CatalogObject.Товары", "ca3db8a8-349b-4b1e-b012-7314a2ed1e92")
+    set_type_id(src, "DocumentObject.Заказ", "0bab41c2-44d2-41b7-affe-7b46b9d36276")
+    shutil.copytree(FIX / "platform_cfg" / "DefinedTypes", src / "DefinedTypes")
+    path = obj.add(src, "EventSubscription", "СОпределяемым", {"ru": "С определяемым"},
+                   subscription=sk.Subscription(["DefinedType.МОбъекты", "DocumentObject.Акт", "DefinedType.ЯОбъекты",
+                                                 "CatalogObject.Товары", "DefinedType.АОбъекты",
+                                                 "DocumentObject.Заказ"], "OnWrite",
+                                                "ОбработчикиСобытий.ЗаказПриЗаписи"))
+    platform = (FIX / "platform_cfg" / "EventSubscriptions" / "СОпределяемым.xml").read_bytes().decode("utf-8")
+    assert norm(read(path)) == norm(platform)
+    assert sk._read_sources(read(path), "cfg")[3:] == [
+        "DefinedType.ЯОбъекты", "DefinedType.МОбъекты", "DefinedType.АОбъекты"]
+
+
+def test_cfg_output_equals_platform_export(tmp_path):
+    """Эталон `platform_cfg` — выгрузка платформы (ibcmd 8.3.27.1606 `config import` → `config check` →
+    `config export`) проекта, который собрал движок. Повторная сборка движком должна совпасть с ней байт в байт,
+    кроме uuid."""
+    src = platform_project(tmp_path)
     made = {
         "EventSubscriptions/ЗаказПриЗаписи.xml": obj.add(
             src, "EventSubscription", "ЗаказПриЗаписи", {"ru": "Заказ при записи"},
