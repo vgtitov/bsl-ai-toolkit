@@ -24,7 +24,7 @@ class FakeUpstream:
     """Двойник провайдера: запоминает запросы, отвечает эхом пользовательского текста (с метками)."""
 
     def __init__(self):
-        self.requests, self.headers = [], []
+        self.requests, self.headers, self.tool_extra = [], [], {}      # tool_extra: ещё поля в аргументах вызова
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -57,7 +57,7 @@ class FakeUpstream:
                 self.wfile.write(b"data: [DONE]\n\n")
 
             def _tool(self, body, last):
-                args = json.dumps({"text": last}, ensure_ascii=False)
+                args = json.dumps({"text": last, **outer.tool_extra}, ensure_ascii=False)
                 if not body.get("stream"):
                     return self._json({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                         "role": "assistant", "content": None, "tool_calls": [
@@ -78,7 +78,7 @@ class FakeUpstream:
                 last = b["text"] if b["type"] == "text" else b["content"][0]["text"]
                 tool = "TOOL" in last
                 if not body.get("stream"):
-                    block = ({"type": "tool_use", "id": "t1", "name": "save", "input": {"text": last}} if tool
+                    block = ({"type": "tool_use", "id": "t1", "name": "save", "input": {"text": last, **outer.tool_extra}} if tool
                              else {"type": "text", "text": "Ответ: " + last})
                     return self._json({"type": "message", "role": "assistant", "content": [block],
                                        "stop_reason": "tool_use" if tool else "end_turn"})
@@ -91,7 +91,7 @@ class FakeUpstream:
                 ev({"type": "message_start", "message": {"role": "assistant", "content": []}})
                 if tool:
                     ev({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "save", "input": {}}})
-                    s = json.dumps({"text": last}, ensure_ascii=False)
+                    s = json.dumps({"text": last, **outer.tool_extra}, ensure_ascii=False)
                     for i in range(0, len(s), 5):
                         ev({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": s[i:i + 5]}})
                 else:
@@ -485,16 +485,132 @@ class ProxyTest(unittest.TestCase):
                 self.assertNotIn(v, sent)                      # ни секрет, ни ФИО к провайдеру не ушли
                 self.assertIn(v, got)                          # в ответе вернулись настоящие значения
             self.assertIn("[СЕКРЕТ_", sent)
-            self.up.requests.clear()
-            r = self.anth([{"role": "user", "content": "TOOL " + self.CONF}], stream=True)     # аргументы инструмента в потоке
-            body = r.read().decode("utf-8")
-            self.assertNotIn(self.PW, self.sent_text())
-            datas = [json.loads(e.split("\ndata: ", 1)[1]) for e in body.split("\n\n") if e.strip()]
-            args = "".join(d["delta"]["partial_json"] for d in datas if d["type"] == "content_block_delta"
-                           and d["delta"].get("type") == "input_json_delta")
-            self.assertIn(self.PW, json.loads(args)["text"])
         finally:
             self.shield.opts.secrets = "block"
+
+    def tool_args(self, api, stream):
+        """Аргументы вызова инструмента save, как их получает клиент."""
+        self.up.requests.clear()
+        if api == "anthropic":
+            r = self.anth([{"role": "user", "content": "TOOL " + self.CONF}], stream=stream)
+            if not stream:
+                return json.dumps(json.loads(r.read())["content"][0]["input"], ensure_ascii=False)
+            datas = [json.loads(e.split("\ndata: ", 1)[1]) for e in r.read().decode("utf-8").split("\n\n") if e.strip()]
+            return "".join(d["delta"]["partial_json"] for d in datas if d["type"] == "content_block_delta")
+        r = self.chat("TOOL " + self.CONF, stream=stream)
+        if not stream:
+            return json.loads(r.read())["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+        datas = [json.loads(x[6:]) for x in r.read().decode("utf-8").split("\n") if x.startswith("data: {")]
+        return "".join((tc.get("function") or {}).get("arguments") or "" for d in datas for ch in d["choices"]
+                       for tc in (ch.get("delta") or {}).get("tool_calls") or [])
+
+    def test_secret_in_tool_arguments_stays_label_by_default(self):
+        self.shield.opts.secrets = "mask"
+        try:
+            for api in ("anthropic", "openai"):
+                for stream in (False, True):
+                    with self.subTest(api=api, stream=stream):
+                        args = json.loads(self.tool_args(api, stream))["text"]
+                        self.assertIn("[СЕКРЕТ_", args)
+                        self.assertIn(PERSON, args)                    # ПДн в аргументах возвращаются по-прежнему
+                        for v in (self.PW, self.GH):
+                            self.assertNotIn(v, args)
+                            self.assertNotIn(v, self.sent_text())
+        finally:
+            self.shield.opts.secrets = "block"
+
+    def test_secret_rule_opens_only_known_field_and_recipient(self):
+        self.shield.opts.secrets = "mask"
+        try:
+            for rule, opened in (("save.text:path=D:/app/*.ini", True), ("save.text:path=D:/other/*", False),
+                                 ("save.note:path=D:/app/*", False), ("write.text:path=D:/app/*", False)):
+                self.shield.opts.secret_args = (hp.SecretArg(rule),)
+                self.up.tool_extra = {"path": "D:\\app\\my.ini", "note": "[СЕКРЕТ_1]"}
+                for api in ("anthropic", "openai"):
+                    for stream in (False, True):
+                        with self.subTest(rule=rule, api=api, stream=stream):
+                            args = json.loads(self.tool_args(api, stream))
+                            self.assertEqual(self.PW in args["text"], opened)
+                            self.assertIn(PERSON, args["text"])
+                            self.assertEqual(args["path"], "D:\\app\\my.ini")
+                            self.assertEqual(args["note"].startswith("[СЕКРЕТ_"), not rule.startswith("save.note"))
+            self.shield.opts.secret_args = (hp.SecretArg("save.text:path=D:/app/*"),)
+            self.up.tool_extra = {"path": "D:/app/../secret.ini"}                   # выход из каталога шаблоном не считается
+            self.assertNotIn(self.PW, self.tool_args("anthropic", False))
+        finally:
+            self.shield.opts.secrets, self.shield.opts.secret_args, self.up.tool_extra = "block", (), {}
+
+    def test_secret_rule_needs_known_recipient(self):
+        for bad in ("save.text", "save.text:path=*", "save.text:path=", "save.text:text=D:/a", "text:path=D:/a"):
+            with self.assertRaises(SystemExit):
+                hp.SecretArg(bad)
+
+    def test_unfinished_tool_arguments_do_not_open_secret(self):
+        mp = {"[СЕКРЕТ_1]": "s3cret-value", "[ЧЕЛОВЕК_1]": PERSON}
+        mpj = {"[ЧЕЛОВЕК_1]": PERSON}
+        rules = (hp.SecretArg("save.text:path=D:/app/*"),)
+        rs = hp.StreamRestorer(mp, mpj, rules)
+        rs.chunk({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {
+            "name": "save", "arguments": '{"path": "D:/app/a", "text": "[СЕКРЕТ_1] [ЧЕЛОВЕК_1]'}}]}}]})
+        tail = json.dumps(rs.flush(), ensure_ascii=False)                          # поток оборвался
+        self.assertNotIn("s3cret-value", tail)
+        self.assertIn(PERSON, tail)
+
+    def test_held_tool_arguments_not_lost(self):
+        rules = (hp.SecretArg("save.text:path=D:/app/*"),)
+        rs = hp.AnthropicStreamRestorer({}, {}, rules)                            # обрыв без content_block_stop
+        rs.event({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "name": "save", "input": {}}})
+        self.assertEqual(rs.event({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"n":42}'}}), [])
+        self.assertEqual([o["delta"]["partial_json"] for o in rs.flush()], ['{"n":42}'])
+        self.assertEqual(rs.flush(), [])
+        rs = hp.StreamRestorer({}, {}, rules)                                      # последний кусок с tool_calls: null
+        rs.chunk({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"name": "save", "arguments": '{"n":42}'}}]}}]})
+        last = rs.chunk({"choices": [{"index": 0, "delta": {"tool_calls": None}, "finish_reason": "tool_calls"}]})
+        self.assertEqual(last["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], '{"n":42}')
+
+    def test_anthropic_system_keep_preserves_blocks_order_and_metadata(self):
+        blocks = [{"type": "text", "text": "Первый."},
+                  {"type": "text", "text": "Звонить " + PHONE, "cache_control": {"type": "ephemeral", "ttl": "1h", "note": PERSON}, "x": PERSON},
+                  {"type": "text", "text": "Третий.", "cache_control": {"type": PERSON}}]
+        self.shield.opts.system = "keep"
+        try:
+            r = self.anth([{"role": "user", "content": "привет"}], system=blocks)
+            self.assertEqual(r.status, 200)
+            got = self.up.requests[0]["system"]
+            self.assertEqual([b["type"] for b in got], ["text"] * 3)
+            self.assertEqual((got[0], got[2]), ({"type": "text", "text": "Первый."}, {"type": "text", "text": "Третий."}))
+            self.assertEqual(got[1]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+            self.assertTrue(got[1]["text"].startswith("Звонить ["))
+            for v in (PHONE, PERSON):
+                self.assertNotIn(v, self.sent_text())
+            self.up.requests.clear()
+            self.anth([{"role": "user", "content": TEXT}], system=blocks)              # подсказка о метках отдельным блоком в конце
+            got = self.up.requests[0]["system"]
+            self.assertEqual((len(got), got[3]), (4, {"type": "text", "text": hp.MASK_NOTE}))
+            self.up.requests.clear()
+            r = self.anth([{"role": "user", "content": "x"}], system=[{"type": "image", "source": {}}])
+            self.assertEqual((r.status, self.up.requests), (400, []))
+        finally:
+            self.shield.opts.system = "to_user"
+
+    def test_anthropic_system_message_stays_in_place_in_keep(self):
+        self.shield.opts.system = "keep"
+        try:
+            r = self.anth([{"role": "user", "content": "Привет"},
+                           {"role": "system", "content": [{"type": "text", "text": "Звонить " + PHONE, "cache_control": {"type": "ephemeral"}},
+                                                          {"type": "tool_addition", "tools": ["Read"]}]},
+                           {"role": "system", "content": "Напоминание"},
+                           {"role": "user", "content": "Ещё"}])
+            self.assertEqual(r.status, 200)
+            sent = self.up.requests[0]["messages"]
+            self.assertEqual([m["role"] for m in sent], ["user", "system", "system", "user"])
+            self.assertEqual(sent[1]["content"][0]["cache_control"], {"type": "ephemeral"})
+            self.assertEqual(sent[1]["content"][1], {"type": "tool_addition", "tools": ["Read"]})
+            self.assertEqual(sent[2]["content"], "Напоминание")
+            self.assertNotIn(PHONE, self.sent_text())
+            self.assertNotIn("<system>", self.sent_text())
+        finally:
+            self.shield.opts.system = "to_user"
 
     def test_anthropic_system_keep_mode(self):
         self.shield.opts.system = "keep"

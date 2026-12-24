@@ -3,7 +3,7 @@
 
 Схема: агент шлёт запрос на http://127.0.0.1:<порт>/v1 -> шлюз обезличивает все тексты запроса (depersonalize.py)
 -> отправляет провайдеру -> в ответе (в том числе в потоке и в аргументах вызова функций) возвращает настоящие
-значения вместо меток. Ключ провайдера держит только шлюз, агент его не видит.
+значения вместо меток; секреты в аргументах остаются метками (LLM_GATEWAY_SECRET_ARGS). Ключ провайдера держит только шлюз, агент его не видит.
 
 Протоколы: OpenAI-совместимый /v1/chat/completions и Anthropic /v1/messages (+ локальные /v1/models и
 /v1/messages/count_tokens, в провайдер не уходят). Провайдер должен поддерживать протокол, которым говорит агент.
@@ -20,13 +20,17 @@
                          системный текст уходит первым блоком сообщения пользователя в обёртке <system>
   LLM_GATEWAY_PORT, LLM_GATEWAY_TOKEN (необязательный общий токен клиента), LLM_GATEWAY_DICT,
   LLM_GATEWAY_TRANSPORT  auto|urllib|curl (auto: при ошибке сертификата в Python переходит на curl).
-  LLM_GATEWAY_SECRETS    block (по умолчанию) | mask: секрет в метку [СЕКРЕТ_N], значение остаётся в шлюзе и возвращается в ответе
+  LLM_GATEWAY_SECRETS    block (по умолчанию) | mask: секрет в метку [СЕКРЕТ_N], значение остаётся в шлюзе и возвращается
+                         в тексте ответа, но не в аргументах инструментов
+  LLM_GATEWAY_SECRET_ARGS  где секрет в аргументах всё же раскрыть: инструмент.поле:поле_получателя=шаблон, через «;»,
+                         например Write.content:file_path=D:/work/app/*.ini
 Журнал: ~/.llm_gateway/gateway.log (только метаданные: модель, размеры, счётчики по видам ПДн, причины блокировок).
 Не защищает от целенаправленной кражи: цель - случайные утечки и ошибки агента. Описание: docs/LLM_GATEWAY.md.
 """
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -55,8 +59,10 @@ import depersonalize as dp
 class Opts:
     """Настройки одного шлюза (build_server): у каждого экземпляра свои, без глобальных переменных."""
 
-    def __init__(self, models=(), system: str = "keep", secrets: str = "block", dump: str | None = None, audit=None):
+    def __init__(self, models=(), system: str = "keep", secrets: str = "block", dump: str | None = None, audit=None,
+                 secret_args=()):
         self.models, self.system, self.secrets, self.dump = tuple(models), system, secrets, dump
+        self.secret_args = tuple(secret_args)     # правила SecretArg: где секрет в аргументах инструмента можно раскрыть
         self.audit = audit                 # audit(rec, payload, mp): свой журнал до отправки; исключение = запрос не уходит
 
 
@@ -93,7 +99,8 @@ def load_cfg(env_file: str | None = None) -> dict:
 # Прячем под нейтральные метки до фильтра и возвращаем после. Свои слова (товары, должности): --safe-words файл (слово в строке).
 MASK_NOTE = ("Важно: в данных встречаются метки вида [ЧЕЛОВЕК_1], [ОРГ_2] — это обезличенные имена и названия. "
              "Это не ошибка. Не придумывай и не подставляй настоящие имена: в ответе пиши метки дословно, "
-             "как они стоят в данных (например, «[ОРГ_3] — 69 320»). Разные метки — разные лица.")
+             "как они стоят в данных (например, «[ОРГ_3] — 69 320»). Разные метки — разные лица. "
+             "Метки [СЕКРЕТ_N] в аргументах инструментов не раскрываются: не перезаписывай строки файлов с ними.")
 
 MASK_NOTE_J = json.dumps(MASK_NOTE, ensure_ascii=False)[1:-1]     # как подсказка выглядит в отправленном JSON
 
@@ -108,6 +115,9 @@ def _letters(n: int) -> str:
         n, r = divmod(n - 1, 26)
         s = chr(97 + r) + s
     return s
+
+
+SECRET_LABEL = "[СЕКРЕТ_"
 
 
 class Shield:
@@ -174,7 +184,7 @@ class Shield:
                 val = text[s:s + n]
                 label = next((k for k, v in self.secrets.items() if v == val), None)
                 if label is None:
-                    label = f"[СЕКРЕТ_{len(self.secrets) + 1}]"
+                    label = f"{SECRET_LABEL}{len(self.secrets) + 1}]"
                     self.secrets[label] = val
                 text = text[:s] + label + text[s + n:]
                 done_to = s
@@ -210,11 +220,12 @@ class Shield:
 
     def maps(self, sent: str | None = None):
         """Карта для ответа: только метки, ушедшие в этом запросе (агент шлёт историю целиком, связность не теряется).
-        Метку, которую модель выдумала или взяла не из этого запроса, шлюз не раскрывает."""
+        Метку, которую модель выдумала или взяла не из этого запроса, шлюз не раскрывает.
+        -> (карта для текста, карта для JSON аргументов инструментов: без секретов)."""
         mp = {**self.session.mapping(), **self.secrets}
         if sent is not None:
             mp = {k: v for k, v in mp.items() if k in sent}
-        return mp, {k: json.dumps(v, ensure_ascii=False)[1:-1] for k, v in mp.items()}
+        return mp, {k: json.dumps(v, ensure_ascii=False)[1:-1] for k, v in mp.items() if not k.startswith(SECRET_LABEL)}
 
 
 class Shields:
@@ -366,7 +377,8 @@ def transform_request(body: dict, shield: Shield) -> dict:
 
 # Протокол Anthropic (/v1/messages): нужен Claude Code / Claude Desktop. Некоторые совместимые провайдеры отвергают
 # поле system («System message must be at the beginning»): для них LLM_GATEWAY_SYSTEM=to_user переносит его в начало
-# первого сообщения пользователя. Вставки role=system посреди диалога такие провайдеры тоже не принимают: всегда текстом.
+# первого сообщения пользователя вместе со вставками role=system посреди диалога. В keep (по умолчанию) system и такие
+# вставки остаются на своих местах: блоки, порядок и cache_control те же, меняется только текст.
 ANTH_FIELDS = ("model", "max_tokens", "messages", "tool_choice", "stream", "temperature", "top_p", "top_k", "stop_sequences")
 
 
@@ -378,6 +390,27 @@ def _texts(blocks, where: str) -> list:
         if not isinstance(b, dict) or b.get("type") != "text":
             raise Blocked("non_text_part_blocked", f"{where}: {b.get('type') if isinstance(b, dict) else b}"[:60])
         out.append(b.get("text") or "")
+    return out
+
+
+def _system_blocks(blocks, shield: Shield, service: bool = False) -> list:
+    """Блоки system по одному: текст через фильтр, из метаданных только cache_control с известными значениями.
+    service: в сообщениях role=system агент шлёт и служебные блоки (tool_addition, tool_removal)."""
+    if not isinstance(blocks, list):
+        raise Blocked("bad_content")
+    out = []
+    for b in blocks:
+        t = b.get("type") if isinstance(b, dict) else None
+        if t == "text":
+            nb = {"type": "text", "text": shield.clean(_texts([b], "system")[0])}
+            cc = b.get("cache_control")
+            if isinstance(cc, dict) and cc.get("type") == "ephemeral":
+                nb["cache_control"] = {"type": "ephemeral", **({"ttl": cc["ttl"]} if cc.get("ttl") in ("5m", "1h") else {})}
+            out.append(nb)
+        elif service and t in ("tool_addition", "tool_removal"):
+            out.append(_clean_strings(b, shield))
+        else:
+            raise Blocked("non_text_part_blocked", f"system: {t}"[:60])
     return out
 
 
@@ -399,7 +432,11 @@ def transform_anthropic(body: dict, shield: Shield) -> dict:
     for m in body["messages"]:
         if not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "system"):
             raise Blocked("bad_message", str(m.get("role") if isinstance(m, dict) else type(m).__name__)[:30])
-        if m["role"] == "system":            # системные вставки агента посреди диалога: в протоколе их нет
+        if m["role"] == "system" and shield.opts.system != "to_user":
+            c = m.get("content")
+            msgs.append({"role": "system", "content": shield.clean(c) if isinstance(c, str) else _system_blocks(c, shield, True)})
+            continue
+        if m["role"] == "system":            # to_user: системные вставки агента посреди диалога уходят текстом пользователя
             c = m.get("content")              # служебные блоки (напр. tool_addition) передаём текстом: картинок тут не бывает
             parts = [c] if isinstance(c, str) else [b.get("text") or "" if isinstance(b, dict) and b.get("type") == "text"
                                                     else json.dumps(b, ensure_ascii=False) for b in c or []]
@@ -433,40 +470,77 @@ def transform_anthropic(body: dict, shield: Shield) -> dict:
             msgs.append({"role": m["role"], "content": nb})
     merged: list = []
     for m in msgs:                           # соседние сообщения одной роли склеиваем: вставки system дают два user подряд
-        if merged and merged[-1]["role"] == m["role"]:
+        if merged and merged[-1]["role"] == m["role"] != "system":
             merged[-1]["content"] += m["content"]
         else:
             merged.append(m)
     msgs = merged
-    system = "\n\n".join(shield.clean(x) for x in _texts(body.get("system"), "system") if x)
-    if re.search(r"\[[А-ЯЁA-Z_]+_\d+\]", json.dumps(msgs, ensure_ascii=False)):
-        system = (system + "\n\n" + MASK_NOTE).strip()
-    if system and shield.opts.system == "to_user":
-        if not msgs or msgs[0]["role"] != "user":
-            msgs.insert(0, {"role": "user", "content": []})
-        msgs[0]["content"].insert(0, {"type": "text", "text": "<system>\n" + system + "\n</system>"})
-    elif system:
-        out["system"] = system
+    note = MASK_NOTE if re.search(r"\[[А-ЯЁA-Z_]+_\d+\]", json.dumps(msgs, ensure_ascii=False)) else ""
+    src = body.get("system")
+    if shield.opts.system == "to_user":
+        system = "\n\n".join([shield.clean(x) for x in _texts(src, "system") if x] + ([note] if note else []))
+        if system:
+            if not msgs or msgs[0]["role"] != "user":
+                msgs.insert(0, {"role": "user", "content": []})
+            msgs[0]["content"].insert(0, {"type": "text", "text": "<system>\n" + system + "\n</system>"})
+    elif src is not None and not isinstance(src, str):
+        out["system"] = _system_blocks(src, shield) + ([{"type": "text", "text": note}] if note else [])   # после cache_control клиента
+    elif src or note:
+        out["system"] = "\n\n".join(x for x in (shield.clean(src or ""), note) if x)
     out["messages"] = msgs
     return out
 
 
-def restore_anthropic(obj: dict, mp: dict, mpj: dict) -> dict:
+class SecretArg:
+    """Разрешение раскрыть секрет в аргументах: инструмент.поле:поле_получателя=шаблон. Всё остальное остаётся меткой."""
+    RX = re.compile(r"([A-Za-z0-9_:\-]+)\.([A-Za-z0-9_\-]+):([A-Za-z0-9_\-]+)=(.+)")
+
+    def __init__(self, rule: str):
+        m = self.RX.fullmatch(rule.strip())
+        if not m or m.group(2) == m.group(3) or not m.group(4).strip("*?/\\ "):
+            raise SystemExit("LLM_GATEWAY_SECRET_ARGS: нужно инструмент.поле:поле_получателя=шаблон с известным получателем, а не " + repr(rule))
+        self.tool, self.field, self.to, self.pattern = m.group(1), m.group(2), m.group(3), m.group(4).strip().replace("\\", "/")
+
+    def allows(self, args: dict) -> bool:
+        v = args.get(self.to)
+        v = v.replace("\\", "/") if isinstance(v, str) else ""
+        return ".." not in v.split("/") and fnmatch.fnmatchcase(v, self.pattern)
+
+
+def restore_args(name, raw: str, mp: dict, mpj: dict, rules=()) -> str:
+    """JSON аргументов инструмента: ПДн раскрываются, секреты остаются метками, кроме поля и получателя из правила.
+    Недописанный или не разобранный JSON: секреты не раскрываются."""
+    out = dp.restore(raw, mpj)
+    own = [r for r in rules if r.tool == name]
+    if not own or SECRET_LABEL not in raw:
+        return out
+    try:
+        src, args = json.loads(raw), json.loads(out)
+    except ValueError:
+        return out
+    if not isinstance(src, dict):
+        return out
+    fields = {r.field for r in own if r.allows(args) and isinstance(src.get(r.field), str)}
+    return json.dumps({**args, **{f: dp.restore(src[f], mp) for f in fields}}, ensure_ascii=False) if fields else out
+
+
+def restore_anthropic(obj: dict, mp: dict, mpj: dict, rules=()) -> dict:
     for b in obj.get("content") or []:
         for f in ("text", "thinking"):
             if isinstance(b.get(f), str):
                 b[f] = dp.restore(b[f], mp)
         if b.get("type") == "tool_use" and "input" in b:
-            b["input"] = json.loads(dp.restore(json.dumps(b["input"], ensure_ascii=False), mpj))
+            b["input"] = json.loads(restore_args(b.get("name"), json.dumps(b["input"], ensure_ascii=False), mp, mpj, rules))
     return obj
 
 
 class AnthropicStreamRestorer:
-    """События SSE Anthropic: метку на стыке кусков придерживаем; хвост выдаём отдельным delta перед content_block_stop."""
+    """События SSE Anthropic: метку на стыке кусков придерживаем; хвост выдаём отдельным delta перед content_block_stop.
+    Аргументы инструмента из правил SecretArg копим целиком: поле и получатель известны только в конце."""
     FIELD = {"text_delta": "text", "thinking_delta": "thinking", "input_json_delta": "partial_json"}
 
-    def __init__(self, mp: dict, mpj: dict):
-        self.mp, self.mpj, self.hold = mp, mpj, {}
+    def __init__(self, mp: dict, mpj: dict, rules=()):
+        self.mp, self.mpj, self.hold, self.rules, self.whole = mp, mpj, {}, rules, {}
 
     def event(self, obj: dict) -> list:
         t, idx = obj.get("type"), obj.get("index")
@@ -478,21 +552,34 @@ class AnthropicStreamRestorer:
                     self.hold[idx] = (dtype, held)
                     cb[f] = dp.restore(emit, self.mp)
             if cb.get("type") == "tool_use" and "input" in cb:
-                restore_anthropic({"content": [cb]}, self.mp, self.mpj)
+                restore_anthropic({"content": [cb]}, self.mp, self.mpj, self.rules)
+                if any(r.tool == cb.get("name") for r in self.rules):
+                    self.whole[idx] = cb["name"]
         if t == "content_block_delta":
             d = obj.get("delta") or {}
             f = self.FIELD.get(d.get("type"))
+            if f == "partial_json" and idx in self.whole and isinstance(d.get(f), str):
+                self.hold[idx] = (d["type"], self.hold.get(idx, ("", ""))[1] + d[f])
+                return []
             if f and isinstance(d.get(f), str):
                 emit, held = split_hold(self.hold.get(idx, ("", ""))[1] + d[f])
                 self.hold[idx] = (d["type"], held)
                 d[f] = dp.restore(emit, self.mpj if f == "partial_json" else self.mp)
         elif t == "content_block_stop":
-            dtype, held = self.hold.pop(idx, ("", ""))
-            if held:
-                f = self.FIELD[dtype]
-                tail = dp.restore(held, self.mpj if f == "partial_json" else self.mp)
-                return [{"type": "content_block_delta", "index": idx, "delta": {"type": dtype, f: tail}}, obj]
+            return self._tail(idx) + [obj]
         return [obj]
+
+    def flush(self) -> list:
+        """Поток оборвался без content_block_stop: придержанное не теряем."""
+        return [o for idx in list(self.hold) for o in self._tail(idx)]
+
+    def _tail(self, idx) -> list:
+        dtype, held = self.hold.pop(idx, ("", ""))
+        if not held:
+            return []
+        f = self.FIELD[dtype]
+        tail = restore_args(self.whole.get(idx), held, self.mp, self.mpj, self.rules) if f == "partial_json" else dp.restore(held, self.mp)
+        return [{"type": "content_block_delta", "index": idx, "delta": {"type": dtype, f: tail}}]
 
 
 # ------------------------------------------------------------------ обратная подстановка
@@ -506,11 +593,17 @@ def split_hold(buf: str):
 
 
 class StreamRestorer:
-    def __init__(self, mp: dict, mpj: dict):
-        self.mp, self.mpj, self.hold = mp, mpj, {}
+    def __init__(self, mp: dict, mpj: dict, rules=()):
+        self.mp, self.mpj, self.hold, self.rules, self.whole = mp, mpj, {}, rules, {}
+
+    def _tail(self, key, held: str) -> str:
+        return restore_args(self.whole.get(key), held, self.mp, self.mpj, self.rules)
 
     def _feed(self, key, text: str, args: bool = False) -> str:
         buf = self.hold.get(key, "") + text
+        if key in self.whole:                             # инструмент из правил SecretArg: аргументы копим до конца вызова
+            self.hold[key] = buf
+            return ""
         emit, held = split_hold(buf)
         self.hold[key] = held
         return dp.restore(emit, self.mpj if args else self.mp)
@@ -522,7 +615,7 @@ class StreamRestorer:
             if not held:
                 continue
             if key[1] == "tool":
-                d = {"tool_calls": [{"index": key[2], "function": {"arguments": dp.restore(held, self.mpj)}}]}
+                d = {"tool_calls": [{"index": key[2], "function": {"arguments": self._tail(key, held)}}]}
             else:
                 d = {key[1]: dp.restore(held, self.mp)}
             out.append({"choices": [{"index": key[0], "delta": d}]})
@@ -540,6 +633,8 @@ class StreamRestorer:
                     d[f] = self._feed((idx, f), d[f])
             for tc in d.get("tool_calls") or []:
                 fn = tc.get("function") or {}
+                if any(r.tool == fn.get("name") for r in self.rules):
+                    self.whole[(idx, "tool", tc.get("index", 0))] = fn["name"]
                 if isinstance(fn.get("arguments"), str):
                     fn["arguments"] = self._feed((idx, "tool", tc.get("index", 0)), fn["arguments"], True)
             if ch.get("finish_reason"):
@@ -548,14 +643,14 @@ class StreamRestorer:
                     if not held:
                         continue
                     if key[1] == "tool":
-                        tail = dp.restore(held, self.mpj)
+                        tail = self._tail(key, held)
                         for tc in d.get("tool_calls") or []:
                             if tc.get("index", 0) == key[2]:
                                 fn = tc.setdefault("function", {})
                                 fn["arguments"] = (fn.get("arguments") or "") + tail
                                 break
                         else:
-                            d.setdefault("tool_calls", []).append({"index": key[2], "function": {"arguments": tail}})
+                            d["tool_calls"] = (d.get("tool_calls") or []) + [{"index": key[2], "function": {"arguments": tail}}]
                     else:
                         d[key[1]] = (d.get(key[1]) or "") + dp.restore(held, self.mp)
             if "delta" in ch or d:
@@ -563,7 +658,7 @@ class StreamRestorer:
         return obj
 
 
-def restore_response(obj: dict, mp: dict, mpj: dict) -> dict:
+def restore_response(obj: dict, mp: dict, mpj: dict, rules=()) -> dict:
     for ch in obj.get("choices") or []:
         m = ch.get("message") or {}
         for f in ("content", "reasoning_content", "reasoning"):
@@ -572,7 +667,7 @@ def restore_response(obj: dict, mp: dict, mpj: dict) -> dict:
         for tc in m.get("tool_calls") or []:
             fn = tc.get("function") or {}
             if isinstance(fn.get("arguments"), str):
-                fn["arguments"] = dp.restore(fn["arguments"], mpj)
+                fn["arguments"] = restore_args(fn.get("name"), fn["arguments"], mp, mpj, rules)
     return obj
 
 
@@ -760,6 +855,7 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                 self._log(rec, t0)
                 return self._send(502, {"type": "error", "error": {"type": "proxy_error", "message": "Прокси: " + type(e).__name__ + ": " + str(e)[:200]}})
             rec["status"] = status
+            rules = shields.opts.secret_args
             try:
                 if status == 200 and body.get("stream") and anth:
                     self.send_response(200)
@@ -767,15 +863,17 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    rs, ev = AnthropicStreamRestorer(mp, mpj), []
+                    rs, ev = AnthropicStreamRestorer(mp, mpj, rules), []
+
+                    def sse(objs):
+                        return "".join("event: " + str(o.get("type")) + "\ndata: " + json.dumps(o, ensure_ascii=False) + "\n\n" for o in objs)
 
                     def flush(ev):
                         if not ev:
                             return
                         data = "\n".join(x[5:].lstrip() for x in ev if x.startswith("data:"))
                         try:
-                            out_ev = "".join("event: " + str(o.get("type")) + "\ndata: " + json.dumps(o, ensure_ascii=False) + "\n\n"
-                                             for o in rs.event(json.loads(data)))
+                            out_ev = sse(rs.event(json.loads(data)))
                         except ValueError:
                             out_ev = "\n".join(ev) + "\n\n"
                         self.wfile.write(out_ev.encode("utf-8"))
@@ -788,6 +886,7 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                             flush(ev)
                             ev = []
                     flush(ev)
+                    self.wfile.write(sse(rs.flush()).encode("utf-8"))
                     self.close_connection = True
                 elif status == 200 and body.get("stream"):
                     self.send_response(200)
@@ -795,7 +894,7 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    rs, ev = StreamRestorer(mp, mpj), []
+                    rs, ev = StreamRestorer(mp, mpj, rules), []
 
                     def put(objs):
                         for o in objs:
@@ -829,7 +928,7 @@ def make_handler(shields: Shields, upstream: Upstream, auth: Auth):
                 else:
                     data = b"".join(lines)
                     if status == 200:
-                        data = json.dumps((restore_anthropic if anth else restore_response)(json.loads(data.decode("utf-8")), mp, mpj),
+                        data = json.dumps((restore_anthropic if anth else restore_response)(json.loads(data.decode("utf-8")), mp, mpj, rules),
                                           ensure_ascii=False).encode("utf-8")
                     self._send(status, data, "application/json")
             except (BrokenPipeError, ConnectionResetError):
@@ -879,13 +978,14 @@ def build_server(cfg: dict, port: int, level: str, dict_path: str | None, host: 
     secrets_mode = cfg.get("LLM_GATEWAY_SECRETS") or "block"
     if secrets_mode not in ("block", "mask"):
         raise SystemExit(f"LLM_GATEWAY_SECRETS: block или mask, а не {secrets_mode!r}")
+    rules = [SecretArg(r) for r in (cfg.get("LLM_GATEWAY_SECRET_ARGS") or "").split(";") if r.strip()]
     if not cfg.get("LLM_GATEWAY_UPSTREAM") or not models:
         raise SystemExit("нужны LLM_GATEWAY_UPSTREAM (адрес API провайдера с /v1) и LLM_GATEWAY_MODELS (модели через запятую)")
     up_url = urllib.parse.urlsplit(cfg["LLM_GATEWAY_UPSTREAM"])
     if up_url.scheme != "https" and not (up_url.scheme == "http" and up_url.hostname in LOOPBACK):
         raise SystemExit("LLM_GATEWAY_UPSTREAM: только https (ключ провайдера идёт в заголовке); http допустим лишь для 127.0.0.1")
     d = dp.Dictionary.from_json(dict_path) if dict_path else None
-    shields = Shields(d, level, ner, safe_words, Opts(models, mode, secrets_mode, dump_sent, audit))
+    shields = Shields(d, level, ner, safe_words, Opts(models, mode, secrets_mode, dump_sent, audit, rules))
     up = Upstream(cfg["LLM_GATEWAY_UPSTREAM"], cfg.get("LLM_GATEWAY_API_KEY", ""), cfg.get("LLM_GATEWAY_TRANSPORT", "auto"))
     srv = ThreadingHTTPServer((host, port), make_handler(shields, up, Auth(tokens, cfg.get("LLM_GATEWAY_TOKEN", ""))))
     srv.daemon_threads = True
