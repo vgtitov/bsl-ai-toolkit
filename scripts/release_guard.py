@@ -148,8 +148,9 @@ def _latest_semver_tag(root: Path, excluded: set[str] | None = None) -> str | No
     return max(candidates)[1] if candidates else None
 
 
-def _require_public_release_content(root: Path, version: str) -> None:
-    """Require the existing private-rule checker for diff and release notes."""
+def _require_public_release_content(
+        root: Path, version: str, *, allow_no_stoplist: bool = False) -> None:
+    """Check release text with local exact policy or hosted generic policy."""
     script = Path(__file__).with_name("public_check.py")
     if not script.is_file():
         raise ReleaseError("public content check is unavailable")
@@ -158,6 +159,8 @@ def _require_public_release_content(root: Path, version: str) -> None:
             (["--json", "--git-diff", baseline], None),
             (["--json", "-"], changelog_section(root, version)),
     ]:
+        if allow_no_stoplist:
+            args = ["--json", "--allow-no-stoplist", *args[1:]]
         result = subprocess.run(
             [sys.executable, str(script), *args],
             cwd=root,
@@ -267,7 +270,7 @@ def validate_pushed_tag(
     if ancestry.returncode != 0:
         raise ReleaseError(
             f"tag {version} commit is not on {remote}/{branch}")
-    _require_public_release_content(root, version)
+    _require_public_release_content(root, version, allow_no_stoplist=True)
 
 
 def _add_release_location(parser: argparse.ArgumentParser) -> None:

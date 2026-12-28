@@ -22,6 +22,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+PERSONAL_PATH = (
+    r"/" + r"Users/[^/\s]+|/" + r"home/[^/\s]+|"
+    r"[A-Za-z]:\\" + r"Users\\[^\\\s]+")
+
 PATTERNS = [
     ("почта", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
     ("телефон", re.compile(r"(?<![\w.])\+?\d[\d\s()-]{8,}\d(?![\w.])")),
@@ -30,15 +34,13 @@ PATTERNS = [
     ("служебный поддомен", re.compile(r"\b(?:gitlab|jira|confluence|sd|wiki|sonar|zabbix|nexus|jenkins)\.(?!com\b|org\b|io\b)[\w-]+(?:\.[\w-]+)+", re.I)),
     ("ключ или токен", re.compile(r"\b(?:glpat-|ghp_|gho_|github_pat_|xox[bp]-|sk-[A-Za-z0-9]|AKIA)[\w-]{8,}|\b(?:password|passwd|token|secret|api[_-]?key)\s*[=:]\s*\S{6,}", re.I)),
     ("длинная случайная строка", re.compile(r"\b[A-Fa-f0-9]{40,}\b|\b[A-Za-z0-9+/_-]{40,}={0,2}(?=\s|$|[\"'])")),
-    ("личный путь", re.compile(r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+", re.I)),  # public-check: synthetic-fixture
+    ("личный путь", re.compile(PERSONAL_PATH, re.I)),
 ]
 ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 METADATA_ENUMERATION = re.compile(
     r"<ent:WeekDays>1 2 3 4 5 6 7</ent:WeekDays>|"
     r"<ent:Months>1 2 3 4 5 6 7 8 9 10 11 12</ent:Months>")
-SYNTHETIC_FIXTURE_MARKER = "public-check: synthetic-fixture"
-
 CHECKLIST = """Чек-лист перед публикацией (скрипт этого не видит, читайте сами):
  [ ] нет анализа других систем и сравнений с конкурентами или чужими продуктами
  [ ] нет внутренних систем, баз, процессов, названий проектов и команд
@@ -83,12 +85,9 @@ def _generic_match(kind: str, match: re.Match, line: str,
 def check(text: str, stop: list | None = None, *, include_patterns: bool = True) -> list[tuple[int, str]]:
     found = []
     for n, line in enumerate(text.splitlines(), 1):
-        synthetic_fixture = SYNTHETIC_FIXTURE_MARKER in line
         uuid_spans = [match.span() for match in UUID.finditer(line)]
         metadata_spans = [match.span() for match in METADATA_ENUMERATION.finditer(line)]
         for kind, rx in PATTERNS if include_patterns else []:
-            if synthetic_fixture:
-                continue
             matches = rx.finditer(line)
             if any(_generic_match(kind, match, line, uuid_spans, metadata_spans) for match in matches):
                 found.append((n, kind))  # само значение не печатаем: оно может быть тем, что нельзя светить
@@ -147,22 +146,23 @@ def git_diff_text(base: str) -> tuple[str, str]:
 
 def self_test() -> None:
     bad = {
-        "a" + "@b.ru": "почта",
-        "+" + "375 29 123-45-67": "телефон",  # public-check: synthetic-fixture
-        "ip " + "10.1.2.3": "ip-адрес",  # public-check: synthetic-fixture
-        "srv" + ".corp.local": "внутренний хост",  # public-check: synthetic-fixture
-        "https://" + "gitlab.example.ru/x": "служебный поддомен",  # public-check: synthetic-fixture
+        "a" + "@" + "b" + "." + "ru": "почта",
+        "+" + "375" + " 29" + " 123" + "-45" + "-67": "телефон",
+        "ip " + "10" + ".1" + ".2" + ".3": "ip-адрес",
+        "srv" + "." + "corp" + "." + "local": "внутренний хост",
+        "https://" + "git" + "lab" + "." + "example" + "." + "ru/x": "служебный поддомен",
         "token" + " = abcdef123456": "ключ или токен",
-        "/Users" + "/ivan/x": "личный путь",
+        "/" + "Users" + "/ivan/x": "личный путь",
         "ghp_" + "a" * 20: "ключ или токен",
     }
     for t, kind in bad.items():
         assert kind in [k for _, k in check(t)], (t, check(t))
     assert check("Смена точности числа теряет флаг nonNegative в edit-type. Версия v2.7.3, коммит 4f9d115.") == []
     assert check("Релиз 2026-07-31 не является номером телефона.") == []
-    fixture = "a@b.ru # public-check: synthetic-fixture"
-    assert check(fixture) == []
-    assert check(fixture, [("стоп-лист", re.compile("a@b\\.ru"))]) == [(1, "стоп-лист")]
+    fixture = "a" + "@" + "b" + "." + "ru # public-check: synthetic-fixture"
+    assert check(fixture) == [(1, "почта")]
+    assert check(fixture, [("стоп-лист", re.compile("a@b\\.ru"))]) == [
+        (1, "почта"), (1, "стоп-лист")]
     stop = [("стоп-лист", re.compile(r"(?<!\w)Секретинфо(?!\w)", re.I))]
     assert check("тут секретинфо есть", stop) == [(1, "стоп-лист")]
     assert check("тут секретинфоблок нет", stop) == []

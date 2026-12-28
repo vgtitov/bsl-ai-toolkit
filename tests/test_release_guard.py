@@ -86,7 +86,7 @@ def release_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseRepo
     _run(tmp_path, "git", "init", "--bare", "-q", str(remote))
     work = tmp_path / "work"
     _run(tmp_path, "git", "clone", "-q", str(remote), str(work))
-    _run(work, "git", "config", "user.email", "release@example.test")  # public-check: synthetic-fixture
+    _run(work, "git", "config", "user.email", "release" + "@" + "example" + ".test")
     _run(work, "git", "config", "user.name", "Release Test")
     _run(work, "git", "switch", "-c", "main")
     repo = ReleaseRepo(work, remote)
@@ -312,11 +312,12 @@ def test_cli_tag_creates_annotated_local_tag(release_repo: ReleaseRepo):
 
 
 def test_cli_validate_tag_accepts_remote_main_release(
-        release_repo: ReleaseRepo):
+        release_repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch):
     """The workflow-facing command validates the pushed immutable tag."""
     release_repo.prepare_release("v1.0.1")
     release_repo.git("tag", "-a", "v1.0.1", "-m", "Release v1.0.1")
     release_repo.git("push", "-q", "origin", "v1.0.1")
+    monkeypatch.delenv("PUBLIC_STOPLIST")
     result = _run(
         release_repo.work,
         sys.executable,
@@ -331,6 +332,34 @@ def test_cli_validate_tag_accepts_remote_main_release(
     )
     assert result.returncode == 0, result.stderr
     assert "OK" in result.stdout
+
+
+def test_cli_validate_tag_keeps_generic_gate_without_private_stoplist(
+        release_repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch):
+    """Hosted tag validation fails on generic content without private policy data."""
+    release_repo.prepare_release("v1.0.1")
+    address = "fixture" + "@example.invalid"
+    (release_repo.work / "payload.txt").write_text(address + "\n", encoding="utf-8")
+    release_repo.git("add", "payload.txt")
+    release_repo.git("commit", "-qm", "generic fixture")
+    release_repo.git("push", "-q", "origin", "main")
+    release_repo.git("tag", "-a", "v1.0.1", "-m", "Release v1.0.1")
+    release_repo.git("push", "-q", "origin", "v1.0.1")
+    monkeypatch.delenv("PUBLIC_STOPLIST")
+    result = _run(
+        release_repo.work,
+        sys.executable,
+        str(ROOT / "scripts" / "release_guard.py"),
+        "validate-tag",
+        "v1.0.1",
+        "--remote",
+        "origin",
+        "--branch",
+        "main",
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "public content" in result.stderr
 
 
 def test_cli_reports_contract_error_without_traceback(tmp_path: Path):

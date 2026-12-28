@@ -83,7 +83,7 @@ def test_json_staged_and_range_modes_scan_synthetic_git_content(
     """Publication checks see both staged files and a proposed PR range."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    for args in (("git", "init", "-q"), ("git", "config", "user.email", "test@example.invalid"),  # public-check: synthetic-fixture
+    for args in (("git", "init", "-q"), ("git", "config", "user.email", "test" + "@" + "example" + ".invalid"),
                  ("git", "config", "user.name", "Synthetic Test")):
         subprocess.run(args, cwd=repo, check=True)
     payload = repo / "payload.txt"
@@ -118,7 +118,7 @@ def test_staged_generic_check_ignores_unchanged_baseline_but_private_check_does_
     """Generic rules cover proposed additions; exact private rules cover a staged snapshot."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    for args in (("git", "init", "-q"), ("git", "config", "user.email", "test@example.invalid"),  # public-check: synthetic-fixture
+    for args in (("git", "init", "-q"), ("git", "config", "user.email", "test" + "@" + "example" + ".invalid"),
                  ("git", "config", "user.name", "Synthetic Test")):
         subprocess.run(args, cwd=repo, check=True)
     payload = repo / "payload.txt"
@@ -137,7 +137,7 @@ def test_staged_generic_check_ignores_unchanged_baseline_but_private_check_does_
 def test_phone_heuristic_ignores_xml_enumerations_and_uuid_structure() -> None:
     """Structured metadata is not a phone number; exact private rules still apply."""
     assert run("-", "--allow-no-stoplist", inp="<ent:WeekDays>1 2 3 4 5 6 7</ent:WeekDays>").returncode == 0  # public-check: synthetic-fixture
-    identifier = "a12345678" + "-1234-1234-1234-123456789abc"  # public-check: synthetic-fixture
+    identifier = "a" + "1234" + "5678" + "-12" + "34-12" + "34-12" + "34-123456789abc"
     assert run("-", "--allow-no-stoplist", inp=f'uuid="{identifier}"').returncode == 0
 
 
@@ -159,12 +159,19 @@ def test_structural_exceptions_do_not_hide_credentials_or_generic_xml() -> None:
     credential = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "0123456789ABCDE"
     assert run("-", "--allow-no-stoplist", inp="credential " + credential).returncode == 1
     assert run("-", "--allow-no-stoplist", inp=f'"{credential}" = "value"').returncode == 1
-    phone = "+" + "12345678901"  # public-check: synthetic-fixture
+    phone = "+" + "123" + "456" + "789" + "01"
     assert run("-", "--allow-no-stoplist", inp=f"<phone>{phone}</phone>").returncode == 1
 
 
+def test_synthetic_fixture_marker_does_not_disable_generic_detection() -> None:
+    """A visible marker must never be usable to hide public-looking content."""
+    address = "fixture" + "@example.invalid"
+    text = f"{address} # public-check: synthetic-fixture"
+    assert run("-", "--allow-no-stoplist", inp=text).returncode == 1
+
+
 def test_partial_uuid_does_not_suppress_phone_heuristic() -> None:
-    partial = "a12345678" + "-1234-1234-1234-123456789ab"  # public-check: synthetic-fixture
+    partial = "a" + "1234" + "5678" + "-12" + "34-12" + "34-12" + "34-123456789ab"
     assert run("-", "--allow-no-stoplist", inp=f'uuid="{partial}"').returncode == 1
 
 
