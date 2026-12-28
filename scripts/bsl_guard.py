@@ -16,9 +16,16 @@
      расширения). Модуль не найден или есть только заимствованным — молчит;
    - query-alias-keyword — псевдоним-ключевое слово в запросе (`КАК Где`, `КАК И`);
    - form-items-by-index — `Элементы[0]` / `Элементы[Сч]` при `Для Сч = …`;
+   - this-object-in-app-module — `ЭтотОбъект` в ManagedApplicationModule.bsl;
    предупреждения (warning, exit 0):
    - dash-in-comment — «—»/«–» в комментарии (BSL LS InvalidCharacterInFile);
-   - avro-date-arithmetic — `Число(Сообщение.Поле) * 86400` (AVRO date строкой).
+   - avro-date-arithmetic — `Число(Сообщение.Поле) * 86400` (AVRO date строкой);
+   - reuse-internal-call — вызов экспортной функции модуля ПовтИсп/Cached изнутри него
+     (кэш не срабатывает);
+   - cancel-in-after — `Отказ = …` в перехватчике &После, `Отказ = Ложь` в &Перед;
+   - wait-jobs-returns-early — `ФоновыеЗадания.ОжидатьЗавершенияВыполнения` вне цикла;
+   - tristate-as-boolean — `Не Элементы.X.АвтоОтметкаНезаполненного` (значение «Авто»);
+   - mail-ignores-copy-lock — отправка почты БСП без проверки блокировки внешних ресурсов.
 
 Чистый stdlib, кроссплатформенно. Комментарии и строковые литералы вырезаются,
 поэтому ключевые слова внутри строк/запросов не дают ложных срабатываний.
@@ -160,7 +167,9 @@ def _strip_comments_and_strings(text: str, comments: dict = None,
 
 _DB_CALL_CODE = "db-call-in-loop"
 _TRAP_CODES = {"dash-in-comment", "query-alias-keyword", "form-items-by-index",
-               "unknown-module-method", "avro-date-arithmetic"}
+               "unknown-module-method", "avro-date-arithmetic", "this-object-in-app-module",
+               "cancel-in-after", "tristate-as-boolean", "reuse-internal-call",
+               "wait-jobs-returns-early", "mail-ignores-copy-lock"}
 _KNOWN_CODES = {code for code, _, _ in _PATTERNS} | {_DB_CALL_CODE} | _TRAP_CODES
 _IGNORE_RX = re.compile(r"^\s*bsl-guard:\s*ignore\b(.*)$", re.IGNORECASE)
 _REASON_SEP = re.compile(r"\s+[-–—]\s+")
@@ -587,6 +596,102 @@ def _module_method_findings(lines, filename):
     return out
 
 
+# --- поведение платформы, которое компиляция и BSL LS не показывают ----------------
+
+_THIS_OBJECT = re.compile(r"(?<![\w.])(?:ЭтотОбъект|ThisObject)\b", re.IGNORECASE)
+_ANNOT_AFTER = re.compile(r"^\s*&(?:После|After)\s*\(", re.IGNORECASE)
+_ANNOT_BEFORE = re.compile(r"^\s*&(?:Перед|Before)\s*\(", re.IGNORECASE)
+_CANCEL_PARAM = re.compile(r"\((?:[^)]*[,\s])?(?:Отказ|Cancel)\s*[,)=]", re.IGNORECASE)
+_CANCEL_SET = re.compile(r"^\s*(?:Отказ|Cancel)\s*=\s*([\wА-Яа-яЁё]+)", re.IGNORECASE)
+_WAIT_JOBS = re.compile(r"(?<![\w.])(?:ФоновыеЗадания|BackgroundJobs)\s*\.\s*"
+                        r"(?:ОжидатьЗавершенияВыполнения|WaitForExecutionCompletion)\s*\(", re.IGNORECASE)
+# Трёхзначные свойства элементов формы (Истина / Ложь / Неопределено = «Авто»): как булево падают.
+_TRISTATE = re.compile(
+    r"(?<![\w.])(?:Не|Not|Если|If|ИначеЕсли|ElsIf|И|And|Или|Or)\s+(?:\w+\s*\.\s*)*"
+    r"(АвтоОтметкаНезаполненного|AutoMarkIncomplete)\b(?!\s*(?:=|<>|\.))", re.IGNORECASE)
+_JOB_STATE = re.compile(r"\.\s*(?:Состояние|State)\b", re.IGNORECASE)
+_MAIL_SEND = re.compile(r"(?<![\w.])РаботаСПочтовымиСообщениями\s*\.\s*ОтправитьПисьм[оа]\s*\(",
+                        re.IGNORECASE)
+
+
+def _loop_depths(lines):
+    """Глубина циклов в начале каждой строки (1-based индекс → глубина)."""
+    depths, depth = {}, 0
+    for lineno, line in enumerate(lines, start=1):
+        depths[lineno] = depth
+        depth = max(0, depth + len(_LOOP_OPEN.findall(line)) - len(_LOOP_CLOSE.findall(line)))
+    return depths
+
+
+def _platform_findings(lines, procs, filename):
+    out = []
+    path = Path(filename)
+    if path.name.lower() == "managedapplicationmodule.bsl":
+        out += [Finding(filename, ln, "this-object-in-app-module",
+                        "ЭтотОбъект в модуле управляемого приложения не определён: модуль не "
+                        "скомпилируется, у расширения молча не применится ВЕСЬ модуль приложения "
+                        "(EDT и BSL LS этого не показывают). Обработчик оповещения — в клиентский "
+                        "общий модуль: Новый ОписаниеОповещения(\"Проц\", <ОбщийМодуль>)")
+                for ln, line in enumerate(lines, start=1) if _THIS_OBJECT.search(line)]
+    for name, (a, b) in procs.items():
+        annot = lines[a - 2] if a >= 2 else ""
+        after, before = _ANNOT_AFTER.match(annot), _ANNOT_BEFORE.match(annot)
+        if not (after or before) or not _CANCEL_PARAM.search(lines[a - 1]):
+            continue
+        for ln in range(a + 1, b):
+            m = _CANCEL_SET.match(lines[ln - 1])
+            if not m:
+                continue
+            if after:
+                out.append(Finding(filename, ln, "cancel-in-after",
+                                   "Отказ в перехватчике &После менять нельзя ни в какую сторону: "
+                                   "«Запрещено изменение параметра, отменяющего действие» без имени "
+                                   "процедуры (проверено на обработчике формы с типом вызова «После») — "
+                                   "перенеси проверку в &Перед", WARNING))
+            elif m.group(1).lower() in ("ложь", "false"):
+                out.append(Finding(filename, ln, "cancel-in-after",
+                                   "в перехватчике &Перед Отказ можно только взвести: Отказ = Ложь "
+                                   "даёт «Запрещено изменение параметра, отменяющего действие»", WARNING))
+    me = _current_module(path)
+    if me and (me.endswith("повтисп") or me.endswith("cached")):
+        exported = [m.group(1) for m in _METHOD_DECL.finditer("\n".join(lines)) if m.group(3)]
+        for name, (a, b) in procs.items():
+            for other in exported:
+                if other == name:
+                    continue
+                rx = re.compile(r"(?<![\w.])" + re.escape(other) + r"\s*\(", re.IGNORECASE)
+                for ln in range(a + 1, b):
+                    if rx.search(lines[ln - 1]):
+                        out.append(Finding(
+                            filename, ln, "reuse-internal-call",
+                            f"{other}() вызвана изнутри модуля с повторным использованием — кэш "
+                            "платформы срабатывает только на вызов извне модуля, здесь функция "
+                            "исполнится заново. Кэшируемое значение получай вызовом из другого модуля",
+                            WARNING))
+    depths = _loop_depths(lines)
+    out += [Finding(filename, ln, "wait-jobs-returns-early",
+                    "ФоновыеЗадания.ОжидатьЗавершенияВыполнения(Массив) возвращает управление при "
+                    "смене состояния ЛЮБОГО задания и не бросает исключений по аварийным — ждать "
+                    "всех циклом до отсутствия СостояниеФоновогоЗадания.Активно", WARNING)
+            for ln, line in enumerate(lines, start=1)
+            if _WAIT_JOBS.search(line) and depths[ln] == 0
+            and not _JOB_STATE.search("\n".join(lines[ln:ln + 6]))]  # результат разбирают по состоянию — как в БСП
+    out += [Finding(filename, ln, "tristate-as-boolean",
+                    f"{m.group(1)} трёхзначное (Истина/Ложь/Неопределено = «Авто»): как булево "
+                    "падает «Преобразование значения к типу Булево» на значении «Авто» — сравнивай "
+                    "явно: = Истина / <> Истина", WARNING)
+            for ln, line in enumerate(lines, start=1) for m in _TRISTATE.finditer(line)]
+    text = "\n".join(lines)
+    if "блокировкаработысвнешнимиресурсами" not in text.lower():
+        out += [Finding(filename, ln, "mail-ignores-copy-lock",
+                        "почта БСП не проверяет блокировку работы с внешними ресурсами: на копии "
+                        "базы письмо уйдёт по-настоящему — перед отправкой проверь "
+                        "БлокировкаРаботыСВнешнимиРесурсами.РаботаСВнешнимиРесурсамиЗаблокирована()",
+                        WARNING)
+                for ln, line in enumerate(lines, start=1) if _MAIL_SEND.search(line)]
+    return out
+
+
 def _trap_findings(lines, procs, comments, strings, filename):
     out = [Finding(filename, ln, "dash-in-comment",
                    "тире «—»/«–» в комментарии: BSL LS даст InvalidCharacterInFile — замени на «-»",
@@ -600,6 +705,7 @@ def _trap_findings(lines, procs, comments, strings, filename):
                     "с 1.9 отдаёт AVRO date строкой «ГГГГ-ММ-ДД», и код падает после обновления "
                     "компоненты — разбирай значение по типу", WARNING)
             for ln, line in enumerate(lines, start=1) if _AVRO_DATE_ARITH.search(line)]
+    out += _platform_findings(lines, procs, filename)
     return out
 
 
