@@ -33,6 +33,7 @@ PATTERNS = [
     ("личный путь", re.compile(r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+", re.I)),  # public-check: synthetic-fixture
 ]
 ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 SYNTHETIC_FIXTURE_MARKER = "public-check: synthetic-fixture"
 
 CHECKLIST = """Чек-лист перед публикацией (скрипт этого не видит, читайте сами):
@@ -58,16 +59,31 @@ def load_stoplist(path: str | None) -> list[tuple[str, re.Pattern]]:
     return out
 
 
+def _generic_match(kind: str, match: re.Match, line: str,
+                   uuid_spans: list[tuple[int, int]]) -> bool:
+    if kind == "ip-адрес" and match.group() == "127.0.0.1":
+        return False
+    if kind == "длинная случайная строка" and re.fullmatch(
+            r"[A-Z][A-Z0-9_]{39,}", match.group()):
+        return False
+    if kind != "телефон":
+        return True
+    return not (ISO_DATE.fullmatch(match.group())
+                or (match.start() > 0 and line[match.start() - 1] == ">"
+                    and match.end() < len(line) and line[match.end()] == "<")
+                or any(start <= match.start() < end for start, end in uuid_spans))
+
+
 def check(text: str, stop: list | None = None, *, include_patterns: bool = True) -> list[tuple[int, str]]:
     found = []
     for n, line in enumerate(text.splitlines(), 1):
         synthetic_fixture = SYNTHETIC_FIXTURE_MARKER in line
+        uuid_spans = [match.span() for match in UUID.finditer(line)]
         for kind, rx in PATTERNS if include_patterns else []:
             if synthetic_fixture:
                 continue
             matches = rx.finditer(line)
-            if any(not (kind == "телефон" and ISO_DATE.fullmatch(match.group()))
-                   for match in matches):
+            if any(_generic_match(kind, match, line, uuid_spans) for match in matches):
                 found.append((n, kind))  # само значение не печатаем: оно может быть тем, что нельзя светить
         for kind, rx in stop or []:
             if rx.search(line):

@@ -134,6 +134,27 @@ def test_staged_generic_check_ignores_unchanged_baseline_but_private_check_does_
     assert run("--json", "--staged", "--stoplist", str(stop), cwd=repo).returncode == 1
 
 
+def test_phone_heuristic_ignores_xml_enumerations_and_uuid_structure() -> None:
+    """Structured metadata is not a phone number; exact private rules still apply."""
+    assert run("-", "--allow-no-stoplist", inp="<ent:WeekDays>1 2 3 4 5 6 7</ent:WeekDays>").returncode == 0  # public-check: synthetic-fixture
+    identifier = "a12345678" + "-1234-1234-1234-123456789abc"  # public-check: synthetic-fixture
+    assert run("-", "--allow-no-stoplist", inp=f'uuid="{identifier}"').returncode == 0
+
+
+def test_generic_check_ignores_loopback_but_not_private_rules(tmp_path: Path) -> None:
+    """Loopback is a public default; an exact private rule must still win."""
+    loopback = "127" + ".0.0.1"
+    assert run("-", "--allow-no-stoplist", inp=loopback).returncode == 0
+    stop = tmp_path / "private-stoplist.txt"
+    stop.write_text(loopback + "\n", encoding="utf-8")
+    assert run("-", "--stoplist", str(stop), inp=loopback).returncode == 1
+
+
+def test_long_uppercase_environment_identifier_is_not_a_token() -> None:
+    identifier = "PUBLIC_" + "A" * 40
+    assert run("-", "--allow-no-stoplist", inp=f"$env:{identifier} = 1").returncode == 0
+
+
 def test_pr_workflow_runs_generic_public_diff_gate() -> None:
     """Public CI scans the proposed PR text without needing private rules."""
     workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(
