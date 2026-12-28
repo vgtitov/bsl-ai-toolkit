@@ -113,6 +113,27 @@ def test_json_staged_and_range_modes_scan_synthetic_git_content(
     assert removed.returncode == 1
 
 
+def test_staged_generic_check_ignores_unchanged_baseline_but_private_check_does_not(
+        tmp_path: Path) -> None:
+    """Generic rules cover proposed additions; exact private rules cover a staged snapshot."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (("git", "init", "-q"), ("git", "config", "user.email", "test@example.invalid"),  # public-check: synthetic-fixture
+                 ("git", "config", "user.name", "Synthetic Test")):
+        subprocess.run(args, cwd=repo, check=True)
+    payload = repo / "payload.txt"
+    marker = "SyntheticPrivacy" + "Marker"
+    payload.write_text("endpoint " + "10" + ".1.2.3\n" + marker + "\nkeep\n", encoding="utf-8")
+    subprocess.run(("git", "add", "payload.txt"), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "base"), cwd=repo, check=True)
+    payload.write_text("endpoint " + "10" + ".1.2.3\n" + marker + "\nchanged\n", encoding="utf-8")
+    subprocess.run(("git", "add", "payload.txt"), cwd=repo, check=True)
+    assert run("--json", "--staged", "--allow-no-stoplist", cwd=repo).returncode == 0
+    stop = tmp_path / "private-stoplist.txt"
+    stop.write_text(marker + "\n", encoding="utf-8")
+    assert run("--json", "--staged", "--stoplist", str(stop), cwd=repo).returncode == 1
+
+
 def test_pr_workflow_runs_generic_public_diff_gate() -> None:
     """Public CI scans the proposed PR text without needing private rules."""
     workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(

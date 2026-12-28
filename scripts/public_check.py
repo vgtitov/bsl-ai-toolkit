@@ -98,8 +98,8 @@ def _patch_text(base_args: list[str]) -> tuple[str, str]:
     return "\n".join(additions), "\n".join(deletions)
 
 
-def staged_text() -> tuple[str, str]:
-    """Return staged snapshot and removed patch lines; undecodable input fails closed."""
+def staged_text() -> tuple[str, str, str]:
+    """Return staged snapshot, additions, and removals; undecodable input fails closed."""
     paths = _git_bytes(
         "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
     pieces = []
@@ -109,7 +109,7 @@ def staged_text() -> tuple[str, str]:
         path = raw_path.decode("utf-8")
         pieces.extend((path, _git_bytes("show", f":{path}").decode("utf-8")))
     additions, deletions = _patch_text(["diff", "--cached", "--no-ext-diff", "--binary"])
-    return "\n".join(pieces + [additions]), deletions
+    return "\n".join(pieces), additions, deletions
 
 
 def git_diff_text(base: str) -> tuple[str, str]:
@@ -195,8 +195,9 @@ def main(argv=None) -> int:
         ap.error("нужен файл или -")
     try:
         removed = ""
+        private_snapshot = None
         if a.staged:
-            text, removed = staged_text()
+            private_snapshot, text, removed = staged_text()
         elif a.git_diff is not None:
             text, removed = git_diff_text(a.git_diff)
         else:
@@ -215,7 +216,10 @@ def main(argv=None) -> int:
         print("стоп-лист не задан (--stoplist или PUBLIC_STOPLIST): имена организаций и людей скрипт не ищет, публикацию не разрешаю. "
               "Без списка проверяйте глазами и запускайте с --allow-no-stoplist.", file=sys.stderr)
         return 2
-    found = check(text, stop) + check(removed, stop, include_patterns=False)
+    found = check(text, stop)
+    if private_snapshot is not None:
+        found += check(private_snapshot, stop, include_patterns=False)
+    found += check(removed, stop, include_patterns=False)
     if machine:
         return _json_report(found, bool(stop))
     for n, kind in found:
