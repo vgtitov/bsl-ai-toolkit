@@ -32,6 +32,11 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: python scripts/release_guard.py validate-tag "$TAG" --remote origin --branch main
 
+      - name: Check generic release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python scripts/release_guard.py notes "$TAG" | python scripts/public_check.py --json - --allow-no-stoplist
+
       - name: Package ai_debug extension source
         run: |
           mkdir -p dist

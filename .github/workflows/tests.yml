@@ -11,12 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
+
+      - name: Check public PR diff
+        if: github.event_name == 'pull_request'
+        run: python scripts/public_check.py --json --git-diff "origin/${{ github.base_ref }}" --allow-no-stoplist
 
       - name: Run tests
         # Зависимости движка/тестов: lxml (правки XML метаданных), openpyxl/xlrd (storage_map), mcp, pytest.

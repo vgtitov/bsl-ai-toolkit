@@ -91,4 +91,17 @@ if [ -n "$dsc" ] && [ -f "$(git rev-parse --show-toplevel 2>/dev/null)/README.md
   "$py" "$dsc" --staged 2>&1 || true
 fi
 
+# --- public-check: staged snapshot and patch, with a private stop-list ---------
+# Проверяется только сам Toolkit: глобальный hooksPath не должен менять чужие репозитории.
+top=$(git rev-parse --show-toplevel 2>/dev/null)
+pcheck="$top/scripts/public_check.py"
+if [ -n "$top" ] && [ -f "$pcheck" ]; then
+  "$py" "$pcheck" --json --staged >&2
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "[public-check] коммит остановлен: нужен приватный стоп-лист и чистая staged-публикация." >&2
+    exit 1
+  fi
+fi
+
 exit 0

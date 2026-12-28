@@ -58,14 +58,16 @@ GITLAB_HOST=gitlab.example.ru GITLAB_TOKEN=... python scripts/mr_review.py --mr 
 ```
 Читает описание, статус, размер, наличие CI и дифф MR через API (только чтение), показывает находки по описанию и CI и по умолчанию просит второе мнение другой модели (`--no-second-opinion` отключает). Токен берётся из `GITLAB_TOKEN` или `GITLAB_PERSONAL_ACCESS_TOKEN`, узел только явный (`--host` или `GITLAB_HOST`: имя узла и необязательный порт, без логина, пути и параметров), перенаправления запрещены, чтобы токен не ушёл на другой адрес. Ошибки сети и ответа печатаются коротко, без токена. Дифф с кодом корпоративного проекта уходит только корпоративным проверяющим (`AI_TOOLKIT_CORP=1`).
 
-## Работа с MR из терминала: status, create, note, merge, sync-main
+## Работа с MR из терминала: status, create, update, note, merge, sync-main
 ```bash
 python scripts/mr_review.py status 12
 python scripts/mr_review.py create --source feat/x --target main --title "..." [--description-file mr.md]
+python scripts/mr_review.py update 12 [--title "..."] [--description-file mr.md]
 python scripts/mr_review.py note 12 --body-file note.md
 python scripts/mr_review.py merge 12 --branch feat/x --repo путь/к/worktree      # только по слову ревьюера
 python scripts/mr_review.py sync-main --repo путь/к/worktree [--target main]
 ```
+`update` меняет только явно переданные title и/или description; он не одобряет и не вливает MR.
 Запись через API на `urllib` в UTF-8 (PowerShell 5.1 `Invoke-RestMethod` портит кириллицу в заголовке и описании). Узел, как у `--mr`, только явный: `--host` или `GITLAB_HOST`, не из `git remote`. Проект — `--project` или путь из `origin`. Токен — `--token-env ИМЯ` или `GITLAB_TOKEN_ENV=ИМЯ` (если у вас несколько серверов и свои имена ключей), иначе `GITLAB_TOKEN` / `GITLAB_PERSONAL_ACCESS_TOKEN`; `.env` рабочего каталога подхватывается без перезаписи env, значение не печатается. TLS проверяется всегда: сервер с самоподписанным сертификатом — `--cafile` или `GITLAB_CA_FILE` (pem сервера; получить `openssl s_client -showcerts -connect <узел>:443` и сверить отпечаток с администратором).
 
 - `create` без `--description-file` берёт `.gitlab/merge_request_templates/Default.md` репозитория, иначе `docs/templates/merge_request_description.md`.
