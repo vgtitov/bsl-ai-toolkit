@@ -29,11 +29,14 @@ PATTERNS = [
     ("внутренний хост", re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.(?:local|lan|corp|internal|intra|intranet|localdomain)\b", re.I)),
     ("служебный поддомен", re.compile(r"\b(?:gitlab|jira|confluence|sd|wiki|sonar|zabbix|nexus|jenkins)\.(?!com\b|org\b|io\b)[\w-]+(?:\.[\w-]+)+", re.I)),
     ("ключ или токен", re.compile(r"\b(?:glpat-|ghp_|gho_|github_pat_|xox[bp]-|sk-[A-Za-z0-9]|AKIA)[\w-]{8,}|\b(?:password|passwd|token|secret|api[_-]?key)\s*[=:]\s*\S{6,}", re.I)),
-    ("длинная случайная строка", re.compile(r"\b[A-Fa-f0-9]{40,}\b|\b[A-Za-z0-9+/_-]{40,}={0,2}(?=\s|$)")),
+    ("длинная случайная строка", re.compile(r"\b[A-Fa-f0-9]{40,}\b|\b[A-Za-z0-9+/_-]{40,}={0,2}(?=\s|$|[\"'])")),
     ("личный путь", re.compile(r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+", re.I)),  # public-check: synthetic-fixture
 ]
 ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
+METADATA_ENUMERATION = re.compile(
+    r"<ent:WeekDays>1 2 3 4 5 6 7</ent:WeekDays>|"
+    r"<ent:Months>1 2 3 4 5 6 7 8 9 10 11 12</ent:Months>")
 SYNTHETIC_FIXTURE_MARKER = "public-check: synthetic-fixture"
 
 CHECKLIST = """Чек-лист перед публикацией (скрипт этого не видит, читайте сами):
@@ -60,17 +63,20 @@ def load_stoplist(path: str | None) -> list[tuple[str, re.Pattern]]:
 
 
 def _generic_match(kind: str, match: re.Match, line: str,
-                   uuid_spans: list[tuple[int, int]]) -> bool:
+                   uuid_spans: list[tuple[int, int]],
+                   metadata_spans: list[tuple[int, int]]) -> bool:
     if kind == "ip-адрес" and match.group() == "127.0.0.1":
         return False
     if kind == "длинная случайная строка" and re.fullmatch(
             r"[A-Z][A-Z0-9_]{39,}", match.group()):
-        return False
+        before, after = line[:match.start()], line[match.end():]
+        if (before.endswith("$env:") or re.search(r"\bexport\s+$", before)) and re.match(r"\s*=", after):
+            return False
     if kind != "телефон":
         return True
     return not (ISO_DATE.fullmatch(match.group())
-                or (match.start() > 0 and line[match.start() - 1] == ">"
-                    and match.end() < len(line) and line[match.end()] == "<")
+                or any(start <= match.start() and match.end() <= end
+                       for start, end in metadata_spans)
                 or any(start <= match.start() < end for start, end in uuid_spans))
 
 
@@ -79,11 +85,12 @@ def check(text: str, stop: list | None = None, *, include_patterns: bool = True)
     for n, line in enumerate(text.splitlines(), 1):
         synthetic_fixture = SYNTHETIC_FIXTURE_MARKER in line
         uuid_spans = [match.span() for match in UUID.finditer(line)]
+        metadata_spans = [match.span() for match in METADATA_ENUMERATION.finditer(line)]
         for kind, rx in PATTERNS if include_patterns else []:
             if synthetic_fixture:
                 continue
             matches = rx.finditer(line)
-            if any(_generic_match(kind, match, line, uuid_spans) for match in matches):
+            if any(_generic_match(kind, match, line, uuid_spans, metadata_spans) for match in matches):
                 found.append((n, kind))  # само значение не печатаем: оно может быть тем, что нельзя светить
         for kind, rx in stop or []:
             if rx.search(line):

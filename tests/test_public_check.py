@@ -155,6 +155,19 @@ def test_long_uppercase_environment_identifier_is_not_a_token() -> None:
     assert run("-", "--allow-no-stoplist", inp=f"$env:{identifier} = 1").returncode == 0
 
 
+def test_structural_exceptions_do_not_hide_credentials_or_generic_xml() -> None:
+    credential = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "0123456789ABCDE"
+    assert run("-", "--allow-no-stoplist", inp="credential " + credential).returncode == 1
+    assert run("-", "--allow-no-stoplist", inp=f'"{credential}" = "value"').returncode == 1
+    phone = "+" + "12345678901"  # public-check: synthetic-fixture
+    assert run("-", "--allow-no-stoplist", inp=f"<phone>{phone}</phone>").returncode == 1
+
+
+def test_partial_uuid_does_not_suppress_phone_heuristic() -> None:
+    partial = "a12345678" + "-1234-1234-1234-123456789ab"  # public-check: synthetic-fixture
+    assert run("-", "--allow-no-stoplist", inp=f'uuid="{partial}"').returncode == 1
+
+
 def test_pr_workflow_runs_generic_public_diff_gate() -> None:
     """Public CI scans the proposed PR text without needing private rules."""
     workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(
