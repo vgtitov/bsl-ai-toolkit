@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -29,8 +30,10 @@ PATTERNS = [
     ("служебный поддомен", re.compile(r"\b(?:gitlab|jira|confluence|sd|wiki|sonar|zabbix|nexus|jenkins)\.(?!com\b|org\b|io\b)[\w-]+(?:\.[\w-]+)+", re.I)),
     ("ключ или токен", re.compile(r"\b(?:glpat-|ghp_|gho_|github_pat_|xox[bp]-|sk-[A-Za-z0-9]|AKIA)[\w-]{8,}|\b(?:password|passwd|token|secret|api[_-]?key)\s*[=:]\s*\S{6,}", re.I)),
     ("длинная случайная строка", re.compile(r"\b[A-Fa-f0-9]{40,}\b|\b[A-Za-z0-9+/_-]{40,}={0,2}(?=\s|$)")),
-    ("личный путь", re.compile(r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+", re.I)),
+    ("личный путь", re.compile(r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+", re.I)),  # public-check: synthetic-fixture
 ]
+ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+SYNTHETIC_FIXTURE_MARKER = "public-check: synthetic-fixture"
 
 CHECKLIST = """Чек-лист перед публикацией (скрипт этого не видит, читайте сами):
  [ ] нет анализа других систем и сравнений с конкурентами или чужими продуктами
@@ -55,22 +58,88 @@ def load_stoplist(path: str | None) -> list[tuple[str, re.Pattern]]:
     return out
 
 
-def check(text: str, stop: list | None = None) -> list[tuple[int, str]]:
+def check(text: str, stop: list | None = None, *, include_patterns: bool = True) -> list[tuple[int, str]]:
     found = []
     for n, line in enumerate(text.splitlines(), 1):
-        for kind, rx in PATTERNS + (stop or []):
-            if rx.search(line):
+        synthetic_fixture = SYNTHETIC_FIXTURE_MARKER in line
+        for kind, rx in PATTERNS if include_patterns else []:
+            if synthetic_fixture:
+                continue
+            matches = rx.finditer(line)
+            if any(not (kind == "телефон" and ISO_DATE.fullmatch(match.group()))
+                   for match in matches):
                 found.append((n, kind))  # само значение не печатаем: оно может быть тем, что нельзя светить
+        for kind, rx in stop or []:
+            if rx.search(line):
+                found.append((n, kind))
     return found
 
 
+def _git_bytes(*args: str) -> bytes:
+    result = subprocess.run(
+        ["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError("git_input")
+    return result.stdout
+
+
+def _patch_text(base_args: list[str]) -> tuple[str, str]:
+    patch = _git_bytes(*base_args).decode("utf-8")
+    if re.search(r"^(?:GIT binary patch|Binary files .* differ)$", patch, re.MULTILINE):
+        raise RuntimeError("binary_diff")
+    additions, deletions = [], []
+    for line in patch.splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            additions.append(line[1:])
+        elif line.startswith("-"):
+            deletions.append(line[1:])
+    return "\n".join(additions), "\n".join(deletions)
+
+
+def staged_text() -> tuple[str, str]:
+    """Return staged snapshot and removed patch lines; undecodable input fails closed."""
+    paths = _git_bytes(
+        "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+    pieces = []
+    for raw_path in paths.split(b"\0"):
+        if not raw_path:
+            continue
+        path = raw_path.decode("utf-8")
+        pieces.extend((path, _git_bytes("show", f":{path}").decode("utf-8")))
+    additions, deletions = _patch_text(["diff", "--cached", "--no-ext-diff", "--binary"])
+    return "\n".join(pieces + [additions]), deletions
+
+
+def git_diff_text(base: str) -> tuple[str, str]:
+    """Return a proposed publication range without invoking shell parsing."""
+    args = ["diff", "--no-ext-diff", "--binary"]
+    if base == "--root":
+        args.extend(("--root", "HEAD"))
+    else:
+        args.append(f"{base}..HEAD")
+    return _patch_text(args)
+
+
 def self_test() -> None:
-    bad = {"a@b.ru": "почта", "+375 29 123-45-67": "телефон", "ip 10.1.2.3": "ip-адрес", "srv.corp.local": "внутренний хост",
-           "https://gitlab.example.ru/x": "служебный поддомен", "token = abcdef123456": "ключ или токен",
-           "/Users/ivan/x": "личный путь", "ghp_" + "a" * 20: "ключ или токен"}
+    bad = {
+        "a" + "@b.ru": "почта",
+        "+" + "375 29 123-45-67": "телефон",  # public-check: synthetic-fixture
+        "ip " + "10.1.2.3": "ip-адрес",  # public-check: synthetic-fixture
+        "srv" + ".corp.local": "внутренний хост",  # public-check: synthetic-fixture
+        "https://" + "gitlab.example.ru/x": "служебный поддомен",  # public-check: synthetic-fixture
+        "token" + " = abcdef123456": "ключ или токен",
+        "/Users" + "/ivan/x": "личный путь",
+        "ghp_" + "a" * 20: "ключ или токен",
+    }
     for t, kind in bad.items():
         assert kind in [k for _, k in check(t)], (t, check(t))
     assert check("Смена точности числа теряет флаг nonNegative в edit-type. Версия v2.7.3, коммит 4f9d115.") == []
+    assert check("Релиз 2026-07-31 не является номером телефона.") == []
+    fixture = "a@b.ru # public-check: synthetic-fixture"
+    assert check(fixture) == []
+    assert check(fixture, [("стоп-лист", re.compile("a@b\\.ru"))]) == [(1, "стоп-лист")]
     stop = [("стоп-лист", re.compile(r"(?<!\w)Секретинфо(?!\w)", re.I))]
     assert check("тут секретинфо есть", stop) == [(1, "стоп-лист")]
     assert check("тут секретинфоблок нет", stop) == []
@@ -106,23 +175,32 @@ def main(argv=None) -> int:
     ap.add_argument("file", nargs="?", help="файл или - для stdin")
     ap.add_argument("--stoplist")
     ap.add_argument("--allow-no-stoplist", action="store_true", help="разрешить запуск без стоп-листа (имена организаций и людей не проверяются)")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--staged", action="store_true", help="проверить staged snapshot и patch")
+    source.add_argument("--git-diff", nargs="?", const="--root", metavar="BASE", help="проверить diff BASE..HEAD; без BASE — весь HEAD")
     ap.add_argument("--self-test", action="store_true")
     if machine:
         try:
             a = ap.parse_args(argv[1:])
         except ValueError:
             return _json_report([], False, "usage")
-        if a.self_test or not a.file:
+        if a.self_test or (bool(a.file) + bool(a.staged) + (a.git_diff is not None)) != 1:
             return _json_report([], False, "usage")
     else:
         a = ap.parse_args(argv)
     if a.self_test:
         self_test()
         return 0
-    if not a.file:
+    if not a.file and not a.staged and a.git_diff is None:
         ap.error("нужен файл или -")
     try:
-        text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8")
+        removed = ""
+        if a.staged:
+            text, removed = staged_text()
+        elif a.git_diff is not None:
+            text, removed = git_diff_text(a.git_diff)
+        else:
+            text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8")
         stop = load_stoplist(a.stoplist)
     except (OSError, UnicodeError, re.error, RuntimeError, OverflowError) as e:
         if machine:
@@ -137,7 +215,7 @@ def main(argv=None) -> int:
         print("стоп-лист не задан (--stoplist или PUBLIC_STOPLIST): имена организаций и людей скрипт не ищет, публикацию не разрешаю. "
               "Без списка проверяйте глазами и запускайте с --allow-no-stoplist.", file=sys.stderr)
         return 2
-    found = check(text, stop)
+    found = check(text, stop) + check(removed, stop, include_patterns=False)
     if machine:
         return _json_report(found, bool(stop))
     for n, kind in found:

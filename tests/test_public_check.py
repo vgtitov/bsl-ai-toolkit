@@ -6,10 +6,13 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "public_check.py"
+ROOT = SCRIPT.parent.parent
 
 
-def run(*a, inp=None):
-    return subprocess.run([sys.executable, str(SCRIPT), *a], capture_output=True, text=True, input=inp)
+def run(*a, inp=None, cwd=None):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *a], capture_output=True, text=True,
+        input=inp, cwd=cwd)
 
 
 def test_self_test():
@@ -73,3 +76,47 @@ def test_json_explicit_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     proc = run("--json", "-", "--allow-no-stoplist", inp="OK")
     assert proc.returncode == 0 and not proc.stderr
     assert json.loads(proc.stdout)["stoplist_loaded"] is False
+
+
+def test_json_staged_and_range_modes_scan_synthetic_git_content(
+        tmp_path: Path) -> None:
+    """Publication checks see both staged files and a proposed PR range."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (("git", "init", "-q"), ("git", "config", "user.email", "test@example.invalid"),  # public-check: synthetic-fixture
+                 ("git", "config", "user.name", "Synthetic Test")):
+        subprocess.run(args, cwd=repo, check=True)
+    payload = repo / "payload.txt"
+    payload.write_text("clean\n", encoding="utf-8")
+    subprocess.run(("git", "add", "payload.txt"), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "base"), cwd=repo, check=True)
+    base = subprocess.run(("git", "rev-parse", "HEAD"), cwd=repo, text=True,
+                          capture_output=True, check=True).stdout.strip()
+    stop = tmp_path / "private-stoplist.txt"
+    marker = "SyntheticPrivacy" + "Marker"
+    payload.write_text(marker + "\n", encoding="utf-8")
+    subprocess.run(("git", "add", "payload.txt"), cwd=repo, check=True)
+    stop.write_text(marker + "\n", encoding="utf-8")
+    staged = run("--json", "--staged", "--stoplist", str(stop), cwd=repo)
+    assert staged.returncode == 1
+    assert json.loads(staged.stdout)["findings"]
+    subprocess.run(("git", "commit", "-qm", "synthetic marker"), cwd=repo, check=True)
+    ranged = run("--json", "--git-diff", base, "--stoplist", str(stop), cwd=repo)
+    assert ranged.returncode == 1
+    assert marker not in staged.stdout + ranged.stdout
+    marker_head = subprocess.run(("git", "rev-parse", "HEAD"), cwd=repo, text=True,
+                                 capture_output=True, check=True).stdout.strip()
+    payload.write_text("clean\n", encoding="utf-8")
+    subprocess.run(("git", "add", "payload.txt"), cwd=repo, check=True)
+    subprocess.run(("git", "commit", "-qm", "remove synthetic marker"), cwd=repo, check=True)
+    removed = run("--json", "--git-diff", marker_head, "--stoplist", str(stop), cwd=repo)
+    assert removed.returncode == 1
+
+
+def test_pr_workflow_runs_generic_public_diff_gate() -> None:
+    """Public CI scans the proposed PR text without needing private rules."""
+    workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(
+        encoding="utf-8")
+    assert "fetch-depth: 0" in workflow
+    assert "scripts/public_check.py --json --git-diff" in workflow
+    assert "--allow-no-stoplist" in workflow

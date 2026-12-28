@@ -135,6 +135,41 @@ def _require_newer_unused_tag(root: Path, version: str) -> None:
                 f"release {version} must be greater than {latest_name}")
 
 
+def _latest_semver_tag(root: Path, excluded: set[str] | None = None) -> str | None:
+    excluded = excluded or set()
+    candidates = []
+    for name in _run_git(root, "tag", "--list").splitlines():
+        if name in excluded:
+            continue
+        try:
+            candidates.append((parse_version(name), name))
+        except ReleaseError:
+            continue
+    return max(candidates)[1] if candidates else None
+
+
+def _require_public_release_content(root: Path, version: str) -> None:
+    """Require the existing private-rule checker for diff and release notes."""
+    script = Path(__file__).with_name("public_check.py")
+    if not script.is_file():
+        raise ReleaseError("public content check is unavailable")
+    baseline = _latest_semver_tag(root, {version}) or "--root"
+    for args, content in [
+            (["--json", "--git-diff", baseline], None),
+            (["--json", "-"], changelog_section(root, version)),
+    ]:
+        result = subprocess.run(
+            [sys.executable, str(script), *args],
+            cwd=root,
+            text=True,
+            input=content,
+            capture_output=True,
+        )
+        if result.returncode:
+            # public_check JSON intentionally omits matched values; do not relay it.
+            raise ReleaseError("public content check did not pass")
+
+
 def _run_verification(root: Path, command: list[str]) -> None:
     if not command:
         raise ReleaseError("verification command must not be empty")
@@ -161,6 +196,7 @@ def preflight_release(
     _require_clean_release_branch(root, remote, branch)
     _require_newer_unused_tag(root, version)
     _require_changelog(root, version)
+    _require_public_release_content(root, version)
     _run_verification(root, verify_command)
 
 
@@ -231,6 +267,7 @@ def validate_pushed_tag(
     if ancestry.returncode != 0:
         raise ReleaseError(
             f"tag {version} commit is not on {remote}/{branch}")
+    _require_public_release_content(root, version)
 
 
 def _add_release_location(parser: argparse.ArgumentParser) -> None:
