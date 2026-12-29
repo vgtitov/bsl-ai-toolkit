@@ -6,7 +6,7 @@
   python scripts/mr_review.py --mr 12 [--project группа/проект] [--no-second-opinion]
       MR по номеру из GitLab (токен GITLAB_TOKEN или GITLAB_PERSONAL_ACCESS_TOKEN, адрес из git remote):
       статус, размер, описание, наличие CI и по умолчанию второе мнение другой модели.
-  python scripts/mr_review.py status|create|note|merge|sync-main ...
+  python scripts/mr_review.py status|create|update|note|merge|sync-main ...
       работа с MR (запись в GitLab): см. `python scripts/mr_review.py merge -h` и docs/MR_REVIEW.md.
       merge запускают только по слову ревьюера.
 
@@ -226,9 +226,9 @@ def _review_mr(a) -> int:
     return 0
 
 
-# ---------- работа с MR: status / create / note / merge / sync-main ----------
+# ---------- работа с MR: status / create / update / note / merge / sync-main ----------
 
-MANAGE_COMMANDS = ("status", "create", "note", "merge", "sync-main")
+MANAGE_COMMANDS = ("status", "create", "update", "note", "merge", "sync-main")
 LONG_LIVED = ("develop", "main", "master")
 WAIT_STATUSES = ("checking", "unchecked", "preparing")  # GitLab ещё считает, можно ли вливать
 
@@ -434,7 +434,7 @@ def _manage(argv: list[str]) -> int:
     common.add_argument("--project", help="группа/проект; по умолчанию путь из git remote origin")
     common.add_argument("--token-env", help="имя переменной с токеном (или GITLAB_TOKEN_ENV)")
     common.add_argument("--cafile", help="pem сервера с самоподписанным сертификатом (или GITLAB_CA_FILE)")
-    ap = argparse.ArgumentParser(prog="mr_review.py", description="Работа с MR GitLab: статус, создание, "
+    ap = argparse.ArgumentParser(prog="mr_review.py", description="Работа с MR GitLab: статус, создание, обновление, "
                                  "комментарий, вливание merge-коммитом, подтягивание цели в ветку.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("status", parents=[common])
@@ -444,6 +444,10 @@ def _manage(argv: list[str]) -> int:
     p.add_argument("--target", default="main")
     p.add_argument("--title", required=True)
     p.add_argument("--description-file", type=Path, help="по умолчанию шаблон описания MR")
+    p = sub.add_parser("update", parents=[common])
+    p.add_argument("iid", type=int)
+    p.add_argument("--title")
+    p.add_argument("--description-file", type=Path)
     p = sub.add_parser("note", parents=[common])
     p.add_argument("iid", type=int)
     p.add_argument("--body-file", type=Path, required=True)
@@ -456,6 +460,8 @@ def _manage(argv: list[str]) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "sync-main":
         return sync_main(a.repo, a.target)
+    if a.cmd == "update" and a.title is None and a.description_file is None:
+        ap.error("update: укажи --title и/или --description-file")
     load_dotenv(a.repo, Path.cwd())
     _, token = gitlab_token(a.token_env)
     host = a.host or os.environ.get("GITLAB_HOST") or ""
@@ -490,6 +496,14 @@ def _run_manage(gl: GitLab, a) -> int:
                                                  "title": a.title, "description": text, "remove_source_branch": remove})
         _show_mr(mr)
         print(f"  remove_source_branch={remove}")
+        return 0
+    if a.cmd == "update":
+        data = {}
+        if a.title is not None:
+            data["title"] = a.title
+        if a.description_file is not None:
+            data["description"] = a.description_file.read_text(encoding="utf-8-sig")
+        _show_mr(gl.call("PUT", f"/merge_requests/{a.iid}", data))
         return 0
     if a.cmd == "note":
         note = gl.call("POST", f"/merge_requests/{a.iid}/notes", {"body": a.body_file.read_text(encoding="utf-8-sig")})

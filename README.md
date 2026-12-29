@@ -106,6 +106,8 @@ python scripts/doctor.py --local-only
 | **Конфигуратор и Хранилище** | Актуальная база разработчика, ограниченная правка и сравнение выгрузок, затем помещение согласованных объектов. [Схема](docs/DEVELOPMENT_ROUTES.md#маршрут-конфигуратор-и-хранилище). |
 | **Файловая база без Хранилища** | Работайте через отдельную копию. Агент может подготовить файлы и инструкции без доступа к рабочей базе. [Вариант без MCP](docs/DEVELOPMENT_ROUTES.md#как-агент-работает-без-mcp). |
 
+Use the [generic template](config/bases.example.toml) in your own repository. An alias resolves the connection, host and credential key. For an alias, writes and smoke require explicit `writable = true`. Explicit server and directory arguments continue to work as before. Use 1C permissions to enforce access.
+
 ## Версии платформы 1С и форматы форм
 
 Больше всего нативных проверок пройдено на **8.3.27**. Нативная проверка означает запуск той же сборки платформы
@@ -173,6 +175,7 @@ python scripts/doctor.py --local-only
 - [Стандарты и методологии](docs/METHODOLOGY_MAP.md). SDLC означает жизненный цикл разработки ПО, SDD означает разработку по спецификации. Там же сопоставление со Сбер AI-Disrupt PDLC и AI PSLC.
 - [Защита данных](#персональные-данные-и-защита-данных). Разграничьте чтение 1С, маскирование ответа и подготовку материала для модели.
 - [Интеграции и подключение](docs/TOOLS.md). Jira, ServiceDesk Plus, Zabbix, Prometheus и другие источники не нужны для первого локального прогона.
+- [Просмотр Kafka](scripts/kafka_look.py) — чтение топиков, сообщений и позиций групп без записи в Kafka. `shift` только показывает план сдвига, не меняя смещения.
 
 ## Как Toolkit сочетается с другими проектами
 

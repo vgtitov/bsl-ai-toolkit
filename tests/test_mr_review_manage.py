@@ -1,4 +1,4 @@
-"""mr_review.py status/create/note/merge/sync-main: чистая логика и git без сети."""
+"""mr_review.py status/create/update/note/merge/sync-main: чистая логика и git без сети."""
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +54,29 @@ def test_gitlab_token(monkeypatch):
     assert mr.gitlab_token("MY_TOKEN") == ("MY_TOKEN", "m")
     monkeypatch.setenv("GITLAB_TOKEN_ENV", "MY_TOKEN")
     assert mr.gitlab_token() == ("MY_TOKEN", "m")
+
+
+def test_update_sends_only_explicit_metadata(tmp_path):
+    description = tmp_path / "description.md"
+    description.write_text("updated description", encoding="utf-8")
+    calls = []
+
+    class FakeGitLab:
+        def call(self, method, path, data):
+            calls.append((method, path, data))
+            return {"iid": 7, "state": "opened", "title": data.get("title", "old"),
+                    "source_branch": "feat/x", "target_branch": "main"}
+
+    args = type("Args", (), {"cmd": "update", "iid": 7,
+                               "title": "updated title", "description_file": description})()
+    assert mr._run_manage(FakeGitLab(), args) == 0
+    assert calls == [("PUT", "/merge_requests/7",
+                      {"title": "updated title", "description": "updated description"})]
+
+
+def test_update_requires_metadata_argument():
+    with pytest.raises(SystemExit):
+        mr._manage(["update", "7"])
 
 
 def test_load_dotenv_does_not_override(tmp_path, monkeypatch):
