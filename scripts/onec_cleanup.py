@@ -61,11 +61,18 @@ if($i.h -lt @HOURS@ -and $d.Name -notlike '*.del'){continue};$r.old+=$i.b
 if(!@DO@){continue}
 $p=$d.FullName;if($p -notlike '*.del'){try{Rename-Item -LiteralPath $p ($d.Name+'.del') -ErrorAction Stop;$p+='.del'}catch{$r.busy++;continue}}
 Remove-Item -LiteralPath $p -Recurse -Force;if(Test-Path -LiteralPath $p){$r.busy++}else{$r.freed+=$i.b}}
-$rm=@(@REMOVE@)
-foreach($d in @(Dirs $work)){if($rm -contains $d.Name){Remove-Item -LiteralPath $d.FullName -Recurse -Force;if(!(Test-Path -LiteralPath $d.FullName)){$r.removed+=$d.Name}}
-elseif(@(@KEEP@) -notcontains $d.Name){$i=Info $d;if($i.d -ge @WDAYS@){$r.work+=@{n=$i.n;b=$i.b;d=$i.d}}}}
+$rm=@(@REMOVE@);$keep=@(@KEEP@)
+foreach($d in @(Dirs $work)){if($keep -contains $d.Name){continue}
+if($rm -contains $d.Name){Remove-Item -LiteralPath $d.FullName -Recurse -Force;if(!(Test-Path -LiteralPath $d.FullName)){$r.removed+=$d.Name}}
+else{$i=Info $d;if($i.d -ge @WDAYS@){$r.work+=@{n=$i.n;b=$i.b;d=$i.d}}}}
 $r.free=(New-Object IO.DriveInfo ([IO.Path]::GetPathRoot([Environment]::GetFolderPath('UserProfile')))).AvailableFreeSpace
 '@@'+(ConvertTo-Json $r -Compress -Depth 4)"""
+
+
+def protected(name: str) -> bool:
+    """Каталог из WORK_KEEP. Правило то же, что в _PS (-contains): регистр не важен; Windows ещё и отбрасывает
+    точки и пробелы в конце имени."""
+    return name.rstrip(" .").casefold() in {k.casefold() for k in WORK_KEEP}
 
 
 def _quote(s: str) -> str:
@@ -240,7 +247,7 @@ def main(argv=None) -> int:
     names = [x.strip() for x in a.remove.split(",") if x.strip()]
     if (a.op == "work") != bool(names):
         ap.error("--remove нужен для work, и только для него")
-    bad = [n for n in names if re.search(r'[\\/:*?"<>|]', n) or n in (".", "..") or n in WORK_KEEP]
+    bad = [n for n in names if re.search(r'[\\/:*?"<>|]', n) or not n.strip(" .") or protected(n)]
     if bad:
         ap.error("не удаляю: " + ", ".join(bad))
     failed = False

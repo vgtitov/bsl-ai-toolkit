@@ -107,3 +107,33 @@ def test_install_keeps_other_hooks_and_is_idempotent(tmp_path, monkeypatch):
 def test_unsafe_arguments_are_refused(argv):
     with pytest.raises(SystemExit):
         m.main(argv)
+
+
+PROTECTED_NAMES = ["smoke", "SMOKE", "Smoke", "point_sync", "POINT_SYNC", "Point_Sync"]
+
+
+@pytest.mark.parametrize("name", PROTECTED_NAMES + ["smoke.", "Smoke ."])
+def test_protected_names_are_refused_before_run(monkeypatch, name):
+    monkeypatch.setattr(m, "run", lambda *a, **k: pytest.fail("до PowerShell дойти не должно"))
+    with pytest.raises(SystemExit):
+        m.main(["work", "--remove", f"старый,{name}"])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PowerShell и регистр имён Windows")
+@pytest.mark.parametrize("on_disk", [("smoke", "point_sync"), ("SMOKE", "Point_Sync")])
+def test_protected_dirs_survive_removal_in_powershell(tmp_path, on_disk):
+    """Имена уходят прямо в PowerShell, мимо проверки в main: правило обязано сработать и в момент удаления."""
+    import subprocess
+    work, outside = tmp_path / "onec-work", tmp_path / "outside"
+    files = [_dir(work, n, 30) for n in on_disk] + [_dir(outside, "чужое", 30)]
+    _dir(work, "старый", 30)
+    # ссылки внутри удаляемой папки: удалить нужно саму ссылку, а не то, на что она указывает
+    for i, target in enumerate([work / on_disk[0], outside / "чужое"]):
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(work / "старый" / f"link{i}"), str(target)],
+                       check=True, capture_output=True)
+    dirs = {"root": str(tmp_path / "нет"), "work": str(work)}
+    r = m.run("", do=True, remove=[*PROTECTED_NAMES, "smoke.", "старый"], **dirs)
+    assert r["removed"] == ["старый"]
+    assert sorted(p.name for p in work.iterdir()) == sorted(on_disk)
+    assert all(f.read_bytes() == b"x" * 1000 for f in files)
+    assert r["work"] == []                                   # и в списке «можно удалить» их нет
