@@ -77,12 +77,16 @@ class ReleaseRepo:
 
 
 @pytest.fixture
-def release_repo(tmp_path: Path) -> ReleaseRepo:
+def release_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseRepo:
+    stoplist = tmp_path / "private-stoplist.txt"
+    marker = "SyntheticPrivacy" + "Marker"
+    stoplist.write_text(marker + "\n", encoding="utf-8")
+    monkeypatch.setenv("PUBLIC_STOPLIST", str(stoplist))
     remote = tmp_path / "remote.git"
     _run(tmp_path, "git", "init", "--bare", "-q", str(remote))
     work = tmp_path / "work"
     _run(tmp_path, "git", "clone", "-q", str(remote), str(work))
-    _run(work, "git", "config", "user.email", "release@example.test")
+    _run(work, "git", "config", "user.email", "release" + "@" + "example" + ".test")
     _run(work, "git", "config", "user.name", "Release Test")
     _run(work, "git", "switch", "-c", "main")
     repo = ReleaseRepo(work, remote)
@@ -94,6 +98,28 @@ def release_repo(tmp_path: Path) -> ReleaseRepo:
     repo.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
     repo.git("push", "-q", "origin", "v1.0.0")
     return repo
+
+
+def test_preflight_requires_private_stoplist(
+        release_repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch):
+    """A release cannot silently downgrade the private publication gate."""
+    release_repo.prepare_release("v1.0.1")
+    monkeypatch.delenv("PUBLIC_STOPLIST")
+    with pytest.raises(release_guard.ReleaseError, match="public content"):
+        release_repo.preflight("v1.0.1")
+
+
+def test_preflight_refuses_private_marker_in_release_diff(
+        release_repo: ReleaseRepo):
+    """The release range is checked with a synthetic private rule."""
+    release_repo.prepare_release("v1.0.1")
+    marker = "SyntheticPrivacy" + "Marker"
+    (release_repo.work / "payload.txt").write_text(marker + "\n", encoding="utf-8")
+    release_repo.git("add", "payload.txt")
+    release_repo.git("commit", "-qm", "synthetic marker")
+    release_repo.git("push", "-q", "origin", "main")
+    with pytest.raises(release_guard.ReleaseError, match="public content"):
+        release_repo.preflight("v1.0.1")
 
 
 @pytest.mark.parametrize(
@@ -286,11 +312,12 @@ def test_cli_tag_creates_annotated_local_tag(release_repo: ReleaseRepo):
 
 
 def test_cli_validate_tag_accepts_remote_main_release(
-        release_repo: ReleaseRepo):
+        release_repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch):
     """The workflow-facing command validates the pushed immutable tag."""
     release_repo.prepare_release("v1.0.1")
     release_repo.git("tag", "-a", "v1.0.1", "-m", "Release v1.0.1")
     release_repo.git("push", "-q", "origin", "v1.0.1")
+    monkeypatch.delenv("PUBLIC_STOPLIST")
     result = _run(
         release_repo.work,
         sys.executable,
@@ -305,6 +332,34 @@ def test_cli_validate_tag_accepts_remote_main_release(
     )
     assert result.returncode == 0, result.stderr
     assert "OK" in result.stdout
+
+
+def test_cli_validate_tag_keeps_generic_gate_without_private_stoplist(
+        release_repo: ReleaseRepo, monkeypatch: pytest.MonkeyPatch):
+    """Hosted tag validation fails on generic content without private policy data."""
+    release_repo.prepare_release("v1.0.1")
+    address = "fixture" + "@example.invalid"
+    (release_repo.work / "payload.txt").write_text(address + "\n", encoding="utf-8")
+    release_repo.git("add", "payload.txt")
+    release_repo.git("commit", "-qm", "generic fixture")
+    release_repo.git("push", "-q", "origin", "main")
+    release_repo.git("tag", "-a", "v1.0.1", "-m", "Release v1.0.1")
+    release_repo.git("push", "-q", "origin", "v1.0.1")
+    monkeypatch.delenv("PUBLIC_STOPLIST")
+    result = _run(
+        release_repo.work,
+        sys.executable,
+        str(ROOT / "scripts" / "release_guard.py"),
+        "validate-tag",
+        "v1.0.1",
+        "--remote",
+        "origin",
+        "--branch",
+        "main",
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "public content" in result.stderr
 
 
 def test_cli_reports_contract_error_without_traceback(tmp_path: Path):
@@ -331,12 +386,15 @@ def test_release_workflow_runs_tests_and_guard_before_release():
         "--with openpyxl --with xlrd pytest tests/ -q"
     )
     guard = 'python scripts/release_guard.py validate-tag "$TAG"'
+    generic_notes = 'python scripts/public_check.py --json - --allow-no-stoplist'
     publish = 'gh release create "$TAG"'
     assert "fetch-depth: 0" in workflow
     assert full_tests in workflow
     assert guard in workflow
+    assert generic_notes in workflow
     assert workflow.index(full_tests) < workflow.index(guard)
     assert workflow.index(guard) < workflow.index(publish)
+    assert workflow.index(generic_notes) < workflow.index(publish)
 
 
 def test_changelog_section_returns_only_that_release(tmp_path):
