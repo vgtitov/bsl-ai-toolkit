@@ -669,6 +669,56 @@ def test_extra_root_respects_configuration_marker_above_source(tmp_path, monkeyp
         ("unknown-module-method", 4, "warning"), ("unknown-module-method", 5, "warning")]
 
 
+@pytest.mark.parametrize("with_marker", [True, False])
+def test_extra_root_prefers_legacy_project_src_to_nested_configuration(tmp_path, monkeypatch, with_marker: bool) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", _CALLS)
+    source = _edt_root(tmp_path, "repo/src") if with_marker else tmp_path / "repo" / "src"
+    _edt_module(source, "ОбщийМодуль1", _LIB)
+    fixture = _edt_root(tmp_path, "repo/fixture/src")
+    _edt_module(fixture, "ОбщийМодуль1", "Процедура Иная() Экспорт\nКонецПроцедуры\n")
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(tmp_path / "repo"))
+    assert [(f.code, f.line, f.severity) for f in _mod().scan_paths([caller])] == [
+        ("unknown-module-method", 4, "warning"), ("unknown-module-method", 5, "warning")]
+
+
+def test_extra_root_with_unreadable_configuration_is_not_indexed(tmp_path, monkeypatch) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", _CALLS)
+    base = _edt_root(tmp_path, "repo/sample/src")
+    _edt_module(base, "ОбщийМодуль1", _LIB)
+    descriptor = base / "Configuration" / "Configuration.mdo"
+    original = Path.read_text
+
+    def read_text(path: Path, *args, **kwargs) -> str:
+        if path == descriptor:
+            raise PermissionError
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(tmp_path / "repo"))
+    assert [(f.code, f.severity) for f in _mod().scan_paths([caller])] == [("extra-root-unusable", "warning")]
+
+
+def test_unreadable_extra_modules_do_not_hide_usable_sibling(tmp_path, monkeypatch) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", _CALLS)
+    blocked = _edt_root(tmp_path, "repo/blocked/src")
+    _edt_module(blocked, "ОбщийМодуль1", "Процедура Иная() Экспорт\nКонецПроцедуры\n")
+    _edt_module(_edt_root(tmp_path, "repo/good/src"), "ОбщийМодуль1", _LIB)
+    original = Path.iterdir
+
+    def iterdir(path: Path):
+        if path == blocked / "CommonModules":
+            raise PermissionError
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(tmp_path / "repo"))
+    assert [(f.code, f.line, f.severity) for f in _mod().scan_paths([caller])] == [
+        ("unknown-module-method", 4, "warning"), ("unknown-module-method", 5, "warning")]
+
+
 def test_explicit_extra_sources_skip_module_without_body(tmp_path, monkeypatch) -> None:
     ext = _edt_root(tmp_path, "ext/src", extension=True)
     caller = _edt_module(ext, "Вызовы", (

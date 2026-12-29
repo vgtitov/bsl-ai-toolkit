@@ -554,10 +554,11 @@ def _cache_entry_ok(hit) -> bool:
             and isinstance(hit[1], bool) and isinstance(hit[2], dict))
 
 
-def _is_extension(root: Path) -> bool:
+def _is_extension(root: Path, *, strict: bool = False) -> bool:
     for f in (root / "Configuration" / "Configuration.mdo", root / "Configuration.xml"):
         if f.is_file():
-            return "configurationextensionpurpose" in _read(f).lower()
+            text = f.read_text(encoding="utf-8-sig", errors="replace") if strict else _read(f)
+            return "configurationextensionpurpose" in text.lower()
     return False
 
 
@@ -567,23 +568,28 @@ def _extra_root_modules(path: Path) -> dict:
         # У проекта с модулями в src маркер может лежать уровнем выше.
         return source.parent if source.name == "src" and not _has_configuration(source) else source
 
-    def usable(root: Path) -> dict:
-        return {} if _is_extension(descriptor_root(root)) else _root_modules(root, require_source=True)
+    def usable(root: Path, *, discovered: bool = False) -> dict:
+        try:
+            owner = descriptor_root(root)
+            if (discovered and not _has_configuration(owner)) or _is_extension(owner, strict=True):
+                return {}
+            return _root_modules(root, require_source=True)
+        except OSError:
+            return {}   # недоступный кандидат не мешает остальным каталогам
 
-    # Явный каталог исходников может быть частичной выгрузкой без Configuration.xml/.mdo.
-    direct = usable(path)
-    if direct:
-        return direct
-    candidates = {d.parent for mask in ("*", "*/src", "src/*", "src/*/src") for d in path.glob(mask + "/CommonModules")
-                  if d.is_dir() and _has_configuration(descriptor_root(d.parent))}
-    found = {r: mods for r in sorted(candidates) if (mods := usable(r))}
+    # Сохраняем приоритет явного пути и его src, включая выгрузки без Configuration.xml/.mdo.
+    for root in (path, path / "src"):
+        if mods := usable(root):
+            return mods
+    candidates = set()
+    for mask in ("*", "*/src", "src/*", "src/*/src"):
+        try:
+            candidates.update(d.parent for d in path.glob(mask + "/CommonModules"))
+        except OSError:
+            continue
+    found = {r: mods for r in sorted(candidates) if (mods := usable(r, discovered=True))}
     if len(found) == 1:
         return next(iter(found.values()))
-    if not found and not _has_configuration(path / "src"):
-        # Прежняя поддержка явного каталога проекта с частичными исходниками в src.
-        wrapped = usable(path / "src")
-        if wrapped:
-            return wrapped
     _ROOT_PROBLEMS[path] = ("там несколько конфигураций, укажи одну: " + ", ".join(map(str, found)) if found
                             else "не найдены пригодные исходники общих модулей основной конфигурации")
     return {}
