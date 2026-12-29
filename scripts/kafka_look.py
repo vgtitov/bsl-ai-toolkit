@@ -388,7 +388,8 @@ def cmd_shift(c, a):
         print(f"[{p}] {old} -> {new}: " + ("позиции не было" if old is None else
                                            f"перечитает {old - new}" if new < old else f"ПРОПУСТИТ {new - old}"))
     back = " ".join(f"--to {p}:{cur[p]}" for p in plan if p in cur)
-    print(f"вернуть как было: shift {a.group} {a.topic} {back} --allow-skip")
+    if back:
+        print(f"вернуть как было: shift {a.group} {a.topic} {back} --allow-skip")
     if not a.apply:
         print(f"-- это план, ничего не записано (группа сейчас {state}); записать — --apply")
         return 0

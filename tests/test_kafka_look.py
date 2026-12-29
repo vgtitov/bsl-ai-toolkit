@@ -59,6 +59,12 @@ def test_plan_by_default_writes_nothing(broker, capsys):
     assert broker.writes == 0 and "перечитает 20" in out and "--to 0:60" in out and "ничего не записано" in out
 
 
+def test_no_rollback_line_without_old_position(broker, capsys):
+    broker.pos = {}
+    assert shift("g", "T", "--to", "0:10") == 0
+    assert "вернуть" not in capsys.readouterr().out
+
+
 def test_apply_moves_and_verifies(broker):
     assert shift("g", "T", "--to", "0:40", "--apply") == 0
     assert broker.pos == {0: 40, 1: 20}
