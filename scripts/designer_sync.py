@@ -29,6 +29,8 @@
        [--objects "ОбщийМодуль.X"] [--comment "TICKET-1"] [--force] [--ext Имя]
        [--version N]  — update: взять версию N, а не последнюю. Сравнить код двух версий:
          update --version N → dump в old → update → dump в new → git diff --no-index old new
+         База нужна НЕ подключённая к хранилищу: в подключённой, где версия новее N, платформа ничего не
+         меняет и всё равно пишет «успешно завершено» (проверено на 8.3.27.1606).
        — хранилище; креды ONEC_REPO_PATH_/USER_/PASS_<КЛЮЧ>. lock/commit — только с явного
          разрешения разработчика (захват блокирует коллег).
   repo history --base ... [--from N | --since ДД.ММ.ГГГГ] [--md файл] [--approved файл] [--mark]
@@ -753,6 +755,9 @@ def main(argv=None):
         run_repo(r, a.base, user, password, (path, ruser, rpass), a.op, a.ext, objects,
                  a.comment, a.force, version=a.version)
         print(f"[ok] repo {a.op} {a.base}" + (f" (объекты: {len(objects)})" if objects else ""))
+        if a.version:
+            print(f"[!] код версии {a.version} сверь выгрузкой: если база подключена к хранилищу и версия в ней новее, "
+                  "платформа её не меняет и ошибки не даёт. Нужна база, не подключённая к хранилищу", file=sys.stderr)
         return
 
     if a.cmd == "status":
