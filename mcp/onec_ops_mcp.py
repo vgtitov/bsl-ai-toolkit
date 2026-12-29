@@ -55,6 +55,15 @@ def load_dotenv_defaults(*dirs):
                 added[k] = v
     return added
 
+
+def load_launch_env(*dirs):
+    """Окружение при запуске сервера: `${ZABBIX_TOKEN:-}` из .mcp.json приходит пустой строкой — это
+    «не задано», значение берём из .env. Общий загрузчик пустое не трогает: для пароля ИБ пусто — значение."""
+    for k in ("ZABBIX_URL", "ZABBIX_TOKEN", "PROMETHEUS_URL"):
+        if not os.environ.get(k):
+            os.environ.pop(k, None)
+    return load_dotenv_defaults(*dirs)
+
 # Стартовая строка события ТЖ: mm:ss.микросек-<длительность>,<Событие>,<остальное>
 _EVENT_RE = re.compile(r"^(\d\d):(\d\d)\.(\d+)-(\d+),(.*)$")
 _MAXVAL = 1000  # усечение длинных значений (Sql/Context) в выводе
@@ -1774,6 +1783,7 @@ try:
         return prometheus_query(base_url, query)
 
     if __name__ == "__main__":
+        load_launch_env()
         # транспорт: stdio (по умолчанию, для локального Claude Code) | sse | streamable-http (для docker-центра)
         mcp.run(transport=os.environ.get("MCP_TRANSPORT", "stdio"))
 except ImportError:  # pragma: no cover — модуль остаётся импортируемым без пакета mcp (для тестов парсера)
