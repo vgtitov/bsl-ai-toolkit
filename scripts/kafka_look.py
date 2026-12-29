@@ -13,14 +13,16 @@
   read <топик> [--last N | --from ДАТА [--to ДАТА] | --offset P:O] [--partition P] [--key K] [--grep ТЕКСТ]
                [--limit N] [--meta] [--out ФАЙЛ.jsonl]
   schema <id | субъект> | subjects [маска]
-  shift <группа> <топик> --to-time ДАТА | --to P:O [--to P:O]   переставить позицию группы (ПИШЕТ, см. ниже)
+  shift <группа> <топик> --to-time ДАТА | --to P:O [--to P:O]   показать план сдвига, без записи
 
-Чтение не вступает в группы и не фиксирует смещений: рабочий обмен его не замечает. В контуре с `prod = true` тела
-сообщений на экран не выводятся (там персональные данные), только в файл по --out.
+Чтение не вступает в группы и не фиксирует смещений. В боевом контуре stdout содержит только метаданные;
+ключи, заголовки и тела — только в новый файл по --out в доверенном приватном каталоге (POSIX, без ACL на общий
+доступ). Фильтры по содержимому в боевом
+контуре недоступны. --meta также исключает ключи, заголовки и тела. Код read: 0 — завершено, 2 — не до конца
+из-за лимита или времени, 1 — ошибка; файл неполного чтения остаётся приватным.
 
-`shift` без --apply лишь показывает план. С --apply пишет, если группа пуста (потребители остановлены). Для контура
-`prod = true` нужен ещё --prod, для сдвига вперёд --allow-skip: пропущенные сообщения группа не прочтёт никогда.
-Потребителю, который хранит позицию у себя, а не в группе (assign), shift не поможет.
+`shift` только показывает план. --apply отвергается до выбора контура; инструмент не изменяет позиции групп.
+--allow-skip разрешает включить в план перемотку вперёд, но не разрешает запись.
 
 Контуры — TOML по пути из env KAFKA_CONTOURS_CONFIG; ${ПЕРЕМЕННАЯ} берётся из окружения или .env:
   [test]
@@ -41,12 +43,14 @@ import sys
 import time
 import tomllib
 import urllib.parse
+from contextlib import ExitStack
 from pathlib import Path
+from typing import TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import kafka_msg as km  # noqa: E402  (реестр схем, разбор AVRO, загрузка .env)
 
 TIMEOUT = 30
+MAX_READ_SCANS = 10_000
 
 
 # ---------- контур ----------
@@ -57,23 +61,31 @@ def load_contour(name: str) -> dict:
         raise SystemExit("нет KAFKA_CONTOURS_CONFIG (TOML с контурами Kafka) в .env/env")
     try:
         config = tomllib.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, tomllib.TOMLDecodeError) as e:
-        raise SystemExit(f"KAFKA_CONTOURS_CONFIG: {e}")
-    if name not in config:
-        raise SystemExit(f"нет контура [{name}] в {path}; есть: {', '.join(config)}")
-    c = config[name]
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        raise SystemExit("KAFKA_CONTOURS_CONFIG: не удалось прочитать TOML контура") from None
+    c = config.get(name)
+    if not isinstance(c, dict):
+        raise SystemExit("нет настройки выбранного контура")
+    brokers = c.get("brokers")
+    if not isinstance(brokers, str) or not brokers.strip():
+        raise SystemExit("контур: требуется непустое поле brokers")
+    configured = c.get("options", {})
+    if not isinstance(configured, dict):
+        raise SystemExit("контур: options должны быть таблицей TOML")
+    if {"bootstrap.servers", "metadata.broker.list"} & configured.keys():
+        raise SystemExit("контур: bootstrap.servers в options запрещён; укажите brokers")
     options = {}
-    for key, value in (c.get("options") or {}).items():
+    for key, value in configured.items():
         if isinstance(value, str):
             for var in re.findall(r"\$\{(\w+)\}", value):
                 if not os.environ.get(var):
-                    raise SystemExit(f"контур {name}: не задана переменная {var} (.env/env) для {key}")
+                    raise SystemExit(f"контур: не задана переменная {var} (.env/env)")
                 value = value.replace("${%s}" % var, os.environ[var])
             if key.endswith(".location") and not Path(value).is_file():
-                raise SystemExit(f"контур {name}: нет файла {value} ({key})")
+                raise SystemExit("контур: нет файла для параметра .location")
         options[key] = value
     # не указано — считаем боевым: ошибка в настройке не должна снимать защиту
-    return {"conf": {"bootstrap.servers": c["brokers"], **options}, "registry": c.get("registry"),
+    return {"conf": {"bootstrap.servers": brokers, **options}, "registry": c.get("registry"),
             "prod": c.get("prod", True) is not False}
 
 
@@ -81,31 +93,34 @@ def consumer(conf):
     from confluent_kafka import Consumer
     # group.id клиент требует всегда; в режиме assign в группу не вступаем и ничего не фиксируем
     return Consumer({**conf, "group.id": "kafka-look-noncommit", "enable.auto.commit": False,
-                     "enable.auto.offset.store": False, "auto.offset.reset": "earliest", "log_level": 2})
+                     "enable.auto.offset.store": False, "auto.offset.reset": "error",
+                     "allow.auto.create.topics": False, "enable.partition.eof": True, "log_level": 0})
 
 
 def admin(conf):
     from confluent_kafka.admin import AdminClient
-    return AdminClient({**conf, "log_level": 2})
+    return AdminClient({**conf, "log_level": 0})
 
 
-def partitions(adm, topic):
+def partitions(adm, topic: str, *, timeout: float = TIMEOUT) -> list[int]:
     # полный список, а не list_topics(topic): запрос по имени СОЗДАЁТ топик, если на брокере включено автосоздание
-    t = adm.list_topics(timeout=TIMEOUT).topics.get(topic)
+    t = adm.list_topics(timeout=timeout).topics.get(topic)
     if t is None or t.error is not None:
         raise SystemExit(f"топик {topic} не найден или нет доступа")
     return sorted(t.partitions)
 
 
-def offsets(adm, tps, spec) -> dict:
+def offsets(adm, tps, spec, *, timeout: float = TIMEOUT) -> dict:
     """{(топик, раздел): смещение} одним запросом; spec — 'latest', 'earliest' или время в мс."""
     from confluent_kafka import TopicPartition
     from confluent_kafka.admin import OffsetSpec
     s = OffsetSpec.for_timestamp(spec) if isinstance(spec, int) else getattr(OffsetSpec, spec)()
     if not tps:
         return {}
-    done = adm.list_offsets({TopicPartition(t, p): s for t, p in tps}, request_timeout=TIMEOUT)
-    return {(tp.topic, tp.partition): f.result().offset for tp, f in done.items()}
+    deadline = time.monotonic() + timeout
+    done = adm.list_offsets({TopicPartition(t, p): s for t, p in tps}, request_timeout=timeout)
+    return {(tp.topic, tp.partition): f.result(timeout=max(0, deadline - time.monotonic())).offset
+            for tp, f in done.items()}
 
 
 def committed(adm, group) -> dict:
@@ -175,8 +190,8 @@ def cmd_groups(c, a):
             pos = committed(adm, g)
             hi = offsets(adm, list(pos), "latest")
             state = states[g].result(timeout=TIMEOUT).state.name
-        except Exception as e:                       # нет прав на одну группу — остальные показываем
-            print(f"{g}: ошибка {str(e)[:120]}")
+        except Exception:                            # нет прав на одну группу — остальные показываем
+            print(f"{g}: не удалось получить позиции", file=sys.stderr)
             continue
         lag = {}
         for tp, o in pos.items():
@@ -224,22 +239,32 @@ def cmd_rate(c, a):
             print(f"{g} / {t}: {read / minutes:.0f} | {came / minutes:.0f} | {lag}")
 
 
+class ReadError(RuntimeError):
+    """A read failed; callers should not print input or upstream error text."""
+
+
 class Decoder:
     def __init__(self, url):
-        self.reg, self.cache = km.Registry(url) if url else None, {}
+        import kafka_msg
+        self.km = kafka_msg
+        self.reg, self.cache = kafka_msg.Registry(url) if url else None, {}
 
-    def __call__(self, raw):
+    def __call__(self, raw: bytes | None, *, timeout: float = TIMEOUT) -> tuple[object, int | None]:
         """(значение, id схемы): Confluent AVRO по реестру, иначе JSON или текст как есть."""
         if raw is None:
             return None, None
         if len(raw) >= 5 and raw[0] == 0:
             sid = int.from_bytes(raw[1:5], "big")
             try:
+                if self.reg is None:
+                    raise ReadError("реестр не задан")
                 if sid not in self.cache:
-                    self.cache[sid] = km.parse_schema(self.reg.by_id(sid))
-                return km.decode(self.cache[sid], raw[5:])[0], sid
-            except (Exception, SystemExit) as e:
-                return f"<не разобрано по схеме {sid}: {type(e).__name__}>", sid
+                    self.cache[sid] = self.km.parse_schema(self.reg.by_id(sid, timeout=timeout))
+                return self.km.decode(self.cache[sid], raw[5:])[0], sid
+            except TimeoutError:
+                raise
+            except (Exception, SystemExit):
+                raise ReadError("не удалось разобрать сообщение по схеме") from None
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -254,74 +279,147 @@ def dumps(o):
     return json.dumps(o, ensure_ascii=False, default=str)
 
 
-def cmd_read(c, a):
-    from confluent_kafka import TopicPartition
-    adm, decode = admin(c["conf"]), Decoder(c["registry"])
-    parts = [a.offset[0]] if a.offset else partitions(adm, a.topic) if a.partition is None else [a.partition]
-    tps = [(a.topic, p) for p in parts]
-    lo, hi = offsets(adm, tps, "earliest"), offsets(adm, tps, "latest")
-    by_time = offsets(adm, tps, a.from_) if a.from_ else {}
-    start, stop = {}, {}
-    for tp in tps:
-        o = a.offset[1] if a.offset else by_time.get(tp, 0) if a.from_ else hi[tp] - a.last
-        if o < 0 and a.from_:
-            continue                                                 # после этой даты сообщений нет
-        o = max(o, lo[tp])
-        if o < hi[tp]:
-            start[tp[1]], stop[tp[1]] = o, hi[tp]                     # до конца на момент старта, новое не ждём
-    cons = consumer(c["conf"])
-    cons.assign([TopicPartition(a.topic, p, o) for p, o in start.items()])
-    show_body = not (a.meta or a.out or c["prod"])
-    out = open(a.out, "w", encoding="utf-8") if a.out else None
-    seen = shown = 0
-    deadline = time.time() + a.timeout
+def remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return min(TIMEOUT, left)
+
+
+def open_export(path: str) -> TextIO:
+    """Open a new export without following an existing leaf or weakening permissions."""
+    if (os.name != "posix" or os.open not in os.supports_dir_fd
+            or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW")):
+        raise ReadError("экспорт требует POSIX с поддержкой приватного файла")
+    dest = Path(path)
+    directory = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        while stop and shown < a.limit and time.time() < deadline:
-            m = cons.poll(1.0)
-            if m is None:
-                continue
-            if m.error():
-                print(f"ошибка: {m.error()}", file=sys.stderr)
-                continue
-            p, when = m.partition(), m.timestamp()[1]
-            if p not in stop:
-                continue
-            late = a.to and when > a.to
-            if late or m.offset() >= stop[p] - 1:
-                del stop[p]
-            if late:
-                continue
-            seen += 1
-            key = decode(m.key())[0]
-            if a.key is not None and str(key) != a.key:
-                continue
-            raw = m.value() or b""
-            body, sid = decode(raw) if show_body or out or a.grep else \
-                (None, int.from_bytes(raw[1:5], "big") if len(raw) >= 5 and raw[0] == 0 else None)
-            heads = {k: v.decode("utf-8", "replace") if v else None for k, v in m.headers() or []}
-            if a.grep and a.grep.lower() not in (dumps(key) + dumps(body) + dumps(heads)).lower():
-                continue
-            shown += 1
-            rec = {"partition": p, "offset": m.offset(), "time": ts(when), "key": key, "schema_id": sid,
-                   "size": len(raw), "headers": heads}
-            if out:
-                out.write(dumps({**rec, "value": body}) + "\n")
-            print(dumps({**rec, "value": body} if show_body else rec))
+        parent = os.fstat(directory)
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
+            raise ReadError("для экспорта нужен собственный приватный каталог")
+        return open(dest.name, "x", encoding="utf-8",
+                    opener=lambda name, flags: os.open(name, flags, 0o600, dir_fd=directory))
     finally:
-        cons.close()
-        if out:
-            out.close()
-    print(f"-- просмотрено {seen}, выведено {shown}"
-          + (", не досмотрено: предел --limit или --timeout" if stop else "") + (f", тела в {a.out}" if a.out else "")
-          + ("; боевой контур, тела только по --out" if c["prod"] and not (a.out or a.meta) else ""), file=sys.stderr)
+        os.close(directory)
+
+
+def cmd_read(c: dict, a: argparse.Namespace) -> int:
+    from confluent_kafka import KafkaError, KafkaException, TopicPartition
+
+    if c["prod"] and (a.key is not None or a.grep is not None):
+        raise SystemExit("фильтр по содержимому в боевом контуре недоступен")
+    if a.meta and a.out:
+        raise SystemExit("--meta и --out нельзя использовать вместе")
+    if a.from_ is not None and a.to is not None and a.from_ > a.to:
+        raise SystemExit("начало интервала позже конца")
+    if a.offset and a.partition is not None and a.offset[0] != a.partition:
+        raise SystemExit("--partition не совпадает с разделом --offset")
+    deadline = time.monotonic() + a.timeout
+    show_payload = not (a.meta or a.out or c["prod"])
+    scanned = shown = 0
+    try:
+        adm = admin(c["conf"])
+        known = partitions(adm, a.topic, timeout=remaining(deadline))
+        parts = [a.offset[0]] if a.offset else known if a.partition is None else [a.partition]
+        if not set(parts).issubset(known):
+            raise ReadError("раздел не найден")
+        tps = [(a.topic, p) for p in parts]
+
+        def lookup(spec: str | int) -> dict:
+            found = offsets(adm, tps, spec, timeout=remaining(deadline))
+            if found.keys() != set(tps):
+                raise ReadError("не получены позиции всех разделов")
+            return found
+
+        lo, hi = lookup("earliest"), lookup("latest")
+        by_time = lookup(a.from_) if a.from_ is not None else None
+        start, stop = {}, {}
+        for tp in tps:
+            if lo[tp] < 0 or hi[tp] < lo[tp]:
+                raise ReadError("неверный диапазон раздела")
+            o = a.offset[1] if a.offset else by_time[tp] if by_time is not None else hi[tp] - a.last
+            if by_time is not None and o < 0:
+                continue  # после этой даты записей нет
+            if a.offset and o < lo[tp]:
+                raise ReadError("запрошенное смещение больше недоступно")
+            o = max(o, lo[tp])
+            if o < hi[tp]:
+                start[tp[1]], stop[tp[1]] = o, hi[tp]
+
+        decode = Decoder(c["registry"]) if show_payload or a.out or a.grep or a.key is not None else None
+        with ExitStack() as stack:
+            remaining(deadline)
+            out = stack.enter_context(open_export(a.out)) if a.out else None
+            if stop:
+                cons = consumer(c["conf"])
+                stack.callback(cons.close)
+                cons.assign([TopicPartition(a.topic, p, o) for p, o in start.items()])
+            while stop and shown < a.limit and scanned < MAX_READ_SCANS:
+                m = cons.poll(min(1.0, remaining(deadline)))
+                if m is None:
+                    continue
+                remaining(deadline)
+                err = m.error()
+                p, o = m.partition(), m.offset()
+                if err and err.code() == KafkaError._PARTITION_EOF:
+                    if p in stop and o >= stop[p]:
+                        del stop[p]
+                    continue
+                if err:
+                    raise ReadError("брокер не вернул запись")
+                scanned += 1
+                if p not in stop or o < start[p]:
+                    continue
+                high = stop[p]
+                if o >= high - 1:
+                    del stop[p]
+                when = m.timestamp()[1]
+                if (o >= high or (a.from_ is not None and when < a.from_)
+                        or (a.to is not None and (when < 0 or when > a.to))):
+                    continue
+                raw = m.value()
+                sid = int.from_bytes(raw[1:5], "big") if raw and len(raw) >= 5 and raw[0] == 0 else None
+                rec = {"partition": p, "offset": o, "time": ts(when), "schema_id": sid, "size": len(raw or b"")}
+                if decode is not None:
+                    key = decode(m.key(), timeout=remaining(deadline))[0]
+                    if a.key is not None and str(key) != a.key:
+                        continue
+                    if show_payload or out or a.grep is not None:
+                        body, _ = decode(raw, timeout=remaining(deadline))
+                        heads = {k: v.decode("utf-8", "replace") if v else None for k, v in m.headers() or []}
+                        if a.grep is not None and a.grep.lower() not in (dumps(key) + dumps(body) + dumps(heads)).lower():
+                            continue
+                        remaining(deadline)
+                        payload = {**rec, "key": key, "headers": heads, "value": body}
+                        if out:
+                            out.write(dumps(payload) + "\n")
+                        if show_payload:
+                            rec = payload
+                shown += 1
+                print(dumps(rec))
+    except TimeoutError:
+        print(f"-- чтение не завершено: таймаут; просмотрено {scanned}, выведено {shown}", file=sys.stderr)
+        return 2
+    except (KafkaException, OSError, ReadError) as e:
+        if time.monotonic() >= deadline:
+            print(f"-- чтение не завершено: таймаут; просмотрено {scanned}, выведено {shown}", file=sys.stderr)
+            return 2
+        detail = str(e) if isinstance(e, ReadError) else "запрос чтения или экспорт не завершён"
+        print(f"-- ошибка чтения: {detail}; просмотрено {scanned}, выведено {shown}", file=sys.stderr)
+        return 1
+    print(f"-- просмотрено {scanned}, выведено {shown}"
+          + ("; чтение не завершено: достигнут лимит" if stop else ""), file=sys.stderr)
+    return 2 if stop else 0
 
 
 def cmd_subjects(c, a):
+    import kafka_msg as km
     names = sorted(s for s in km._get_json(km.Registry(c["registry"]).url + "/subjects") if (a.mask or "").lower() in s.lower())
     print(*names, f"-- субъектов: {len(names)}", sep="\n")
 
 
 def cmd_schema(c, a):
+    import kafka_msg as km
     url = km.Registry(c["registry"]).url
     sch = km._get_json(f"{url}/schemas/ids/{a.what}" if a.what.isdigit()
                        else f"{url}/subjects/{urllib.parse.quote(a.what)}/versions/latest")
@@ -348,10 +446,13 @@ def plan_shift(cur: dict, lo: dict, hi: dict, target: dict, allow_skip: bool) ->
     return plan
 
 
-def cmd_shift(c, a):
-    from confluent_kafka import ConsumerGroupTopicPartitions, TopicPartition
-    if a.apply and c["prod"] and not a.prod:
-        raise SystemExit(f"контур {a.env} боевой: запись только с --prod и по прямому разрешению человека")
+def require_plan_only(a: argparse.Namespace) -> None:
+    if a.apply:
+        raise SystemExit("shift: доступен только план; запись отключена")
+
+
+def cmd_shift(c: dict, a: argparse.Namespace) -> int:
+    require_plan_only(a)
     adm = admin(c["conf"])
     tps = [(a.topic, p) for p in partitions(adm, a.topic)]
 
@@ -366,15 +467,8 @@ def cmd_shift(c, a):
         target = dict(a.to)
     else:                                                            # после даты пусто — конец раздела
         target = {p: o if o >= 0 else hi[p] for p, o in by_part(offsets(adm, tps, a.to_time)).items()}
-    deadline = time.time() + a.wait * 60
-    while True:
-        state = adm.describe_consumer_groups([a.group])[a.group].result(timeout=TIMEOUT).state.name
-        if not a.apply or state in ("EMPTY", "DEAD"):
-            break
-        if time.time() >= deadline:
-            raise SystemExit(f"группа {a.group}: {state}, а нужна пустая — останови потребителей (--wait МИНУТ — подождать)")
-        time.sleep(5)
-    cur = current()                                                  # после ожидания: позиция могла уйти
+    state = adm.describe_consumer_groups([a.group])[a.group].result(timeout=TIMEOUT).state.name
+    cur = current()
     if not a.to:
         target = {p: o for p, o in target.items() if p in cur}
         if not target:
@@ -387,18 +481,18 @@ def cmd_shift(c, a):
         old = cur.get(p)
         print(f"[{p}] {old} -> {new}: " + ("позиции не было" if old is None else
                                            f"перечитает {old - new}" if new < old else f"ПРОПУСТИТ {new - old}"))
-    back = " ".join(f"--to {p}:{cur[p]}" for p in plan if p in cur)
-    if back:
-        print(f"вернуть как было: shift {a.group} {a.topic} {back} --allow-skip")
-    if not a.apply:
-        print(f"-- это план, ничего не записано (группа сейчас {state}); записать — --apply")
-        return 0
-    adm.alter_consumer_group_offsets([ConsumerGroupTopicPartitions(
-        a.group, [TopicPartition(a.topic, p, o) for p, o in plan.items()])])[a.group].result(timeout=TIMEOUT)
-    now = current()
-    wrong = {p: now.get(p) for p, o in plan.items() if now.get(p) != o}
-    print(f"-- НЕ СОШЛОСЬ после записи: {wrong}" if wrong else f"-- записано и перечитано: разделов {len(plan)}")
-    return 1 if wrong else 0
+    print(f"-- это план, ничего не записано (группа сейчас {state})")
+    return 0
+
+
+def bounded_int(value: str, low: int, high: int) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        n = low - 1
+    if not low <= n <= high:
+        raise argparse.ArgumentTypeError(f"требуется целое число от {low} до {high}")
+    return n
 
 
 def build_parser():
@@ -420,38 +514,42 @@ def build_parser():
     s = sub.add_parser("read")
     s.add_argument("topic")
     where = s.add_mutually_exclusive_group()
-    where.add_argument("--last", type=int, default=5, help="на каждый раздел")
+    where.add_argument("--last", type=lambda v: bounded_int(v, 1, MAX_READ_SCANS), default=5, help="на каждый раздел")
     where.add_argument("--from", dest="from_", type=parse_when)
     where.add_argument("--offset", type=parse_po)
     s.add_argument("--to", type=parse_when)
-    s.add_argument("--partition", type=int)
+    s.add_argument("--partition", type=lambda v: bounded_int(v, 0, 2**31 - 1))
     s.add_argument("--key")
     s.add_argument("--grep", help="подстрока в ключе, теле или заголовках")
-    s.add_argument("--limit", type=int, default=50)
-    s.add_argument("--timeout", type=int, default=120, help="секунд на весь просмотр")
-    s.add_argument("--meta", action="store_true", help="без тел")
-    s.add_argument("--out", help="тела — в файл JSON Lines")
+    s.add_argument("--limit", type=lambda v: bounded_int(v, 1, MAX_READ_SCANS), default=50)
+    s.add_argument("--timeout", type=lambda v: bounded_int(v, 1, 300), default=120,
+                   help="бюджет чтения в секундах, 1–300")
+    s.add_argument("--meta", action="store_true", help="без ключей, заголовков и тел")
+    s.add_argument("--out", help="новый приватный файл JSON Lines (POSIX)")
     s = sub.add_parser("shift")
     s.add_argument("group")
     s.add_argument("topic")
     where = s.add_mutually_exclusive_group(required=True)
     where.add_argument("--to-time", type=parse_when)
     where.add_argument("--to", type=parse_po, action="append")
-    s.add_argument("--wait", type=float, default=0, help="минут ждать, пока группа опустеет")
-    for flag in ("--apply", "--prod", "--allow-skip"):
-        s.add_argument(flag, action="store_true")
+    s.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--prod", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--allow-skip", action="store_true", help="включить сдвиг вперёд в план")
     return ap
 
 
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
+    if a.cmd == "shift":
+        require_plan_only(a)
+    import kafka_msg  # noqa: F401  (загрузка .env только для команд наблюдения)
     contour = load_contour(a.env)
-    print(f"-- контур {a.env}{' (боевой)' if contour['prod'] else ''}", file=sys.stderr)
+    print(f"-- выбран {'боевой' if contour['prod'] else 'небоевой'} контур", file=sys.stderr)
     from confluent_kafka import KafkaException
     try:
         return globals()["cmd_" + a.cmd](contour, a) or 0
-    except (KafkaException, OSError) as e:                            # нет сети, прав, субъекта в реестре
-        raise SystemExit(f"{type(e).__name__}: {e}")
+    except (KafkaException, OSError, ValueError, ReadError):
+        raise SystemExit("операция прервана: не удалось завершить запрос или обработать данные") from None
 
 
 if __name__ == "__main__":
