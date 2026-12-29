@@ -25,7 +25,14 @@
    - cancel-in-after — `Отказ = …` в перехватчике &После, `Отказ = Ложь` в &Перед;
    - wait-jobs-returns-early — `ФоновыеЗадания.ОжидатьЗавершенияВыполнения` вне цикла;
    - tristate-as-boolean — `Не Элементы.X.АвтоОтметкаНезаполненного` (значение «Авто»);
-   - mail-ignores-copy-lock — отправка почты БСП без проверки блокировки внешних ресурсов.
+   - mail-ignores-copy-lock — отправка почты БСП без проверки блокировки внешних ресурсов;
+   - query-turnovers-unbounded — `Обороты(, , Регистратор, )`: ни периода, ни отбора. В схеме
+     СКД молчит, если есть параметры НачалоПериода и КонецПериода: их подставит автозаполнение.
+3. Запросы схем СКД (Template.dcs, Template.xml): BSL LS их не читает. Кроме
+   query-turnovers-unbounded — то, что в модулях ловит BSL LS (JoinWithSubQuery,
+   JoinWithVirtualTable), предупреждения:
+   - query-join-subquery — соединение с вложенным запросом;
+   - query-join-virtual-table — соединение с виртуальной таблицей.
 
 Чистый stdlib, кроссплатформенно. Комментарии и строковые литералы вырезаются,
 поэтому ключевые слова внутри строк/запросов не дают ложных срабатываний.
@@ -43,6 +50,7 @@
 """
 import argparse
 import hashlib
+import html
 import json
 import os
 import re
@@ -169,7 +177,8 @@ _DB_CALL_CODE = "db-call-in-loop"
 _TRAP_CODES = {"dash-in-comment", "query-alias-keyword", "form-items-by-index",
                "unknown-module-method", "avro-date-arithmetic", "this-object-in-app-module",
                "cancel-in-after", "tristate-as-boolean", "reuse-internal-call",
-               "wait-jobs-returns-early", "mail-ignores-copy-lock"}
+               "wait-jobs-returns-early", "mail-ignores-copy-lock", "query-turnovers-unbounded",
+               "query-join-subquery", "query-join-virtual-table"}
 _KNOWN_CODES = {code for code, _, _ in _PATTERNS} | {_DB_CALL_CODE} | _TRAP_CODES
 _IGNORE_RX = re.compile(r"^\s*bsl-guard:\s*ignore\b(.*)$", re.IGNORECASE)
 _REASON_SEP = re.compile(r"\s+[-–—]\s+")
@@ -307,6 +316,80 @@ def _query_alias_findings(strings, filename):
                     filename, start_line + s.count("\n", 0, m.start()), "query-alias-keyword",
                     f"псевдоним «{word}» в запросе — ключевое слово языка запросов, платформа "
                     "упадёт «Ожидается имя»; дай смысловой псевдоним"))
+    return out
+
+
+_TURNOVERS = re.compile(
+    r"\.(?:Обороты(?:ДтКт)?|ОстаткиИОбороты|(?:DrCr)?Turnovers|BalanceAndTurnovers)\s*\(", re.IGNORECASE)
+_JOIN = re.compile(r"\b(?:СОЕДИНЕНИЕ|JOIN)\b", re.IGNORECASE)
+_SUBQUERY = re.compile(r"\(\s*(?:ВЫБРАТЬ|SELECT)\b", re.IGNORECASE)
+_VIRTUAL_TABLE = re.compile(
+    r"\s*(?:Регистр|\w*Register)\w*\.\w+\.(?:Остатки|Обороты|ОборотыДтКт|ОстаткиИОбороты|СрезПоследних|"
+    r"СрезПервых|ДвиженияССубконто|Balance|Turnovers|DrCrTurnovers|BalanceAndTurnovers|SliceLast|"
+    r"SliceFirst|RecordsWithExtDimensions)\b", re.IGNORECASE)
+
+
+def _blank_query_noise(s):
+    """Комментарии, символ продолжения `|` и литералы запроса — пробелами: позиции не сдвигаются."""
+    s = re.sub(r"//[^\n]*", lambda c: " " * len(c.group()), s)
+    s = re.sub(r'""[^"]*""|"[^"]*"', lambda c: re.sub(r"[^\n]", " ", c.group()), s)
+    return re.sub(r"(?m)^([ \t]*)\|", r"\1 ", s)
+
+
+def _call_args(s, start):
+    """Аргументы вызова, скобка которого открыта перед start; (аргументы, позиция за скобкой)."""
+    args, depth, begin = [], 1, start
+    for i in range(start, len(s)):
+        ch = s[i]
+        if ch in "({":
+            depth += 1
+        elif ch in ")}":
+            depth -= 1
+            if not depth:
+                return args + [s[begin:i].strip()], i + 1
+        elif ch == "," and depth == 1:
+            args.append(s[begin:i].strip())
+            begin = i + 1
+    return [], len(s)
+
+
+def _query_table_findings(strings, filename, joins=False):
+    out = []
+
+    def add(start_line, s, pos, code, message):
+        out.append(Finding(filename, start_line + s.count("\n", 0, pos), code, message, WARNING))
+
+    for start_line, raw in strings:
+        if not _QUERY_TEXT.search(raw):
+            continue
+        s = _blank_query_noise(raw)
+        for m in _TURNOVERS.finditer(s):
+            args, _ = _call_args(s, m.end())
+            if len(args) >= 3 and args[2] and not (args[0] or args[1] or any(args[3:])):
+                add(start_line, s, m.start(), "query-turnovers-unbounded",
+                    f"обороты с периодичностью «{args[2]}» без периода и отбора: запрос читает все движения "
+                    "регистра за всю историю и растёт вместе с ним — задай начало и конец периода и "
+                    "условие по измерениям в параметрах виртуальной таблицы")
+        if not joins:
+            continue
+        flagged = set()
+        for m in _JOIN.finditer(s):
+            sub = _SUBQUERY.match(s, m.end() + len(s[m.end():]) - len(s[m.end():].lstrip()))
+            if sub:
+                flagged.add(sub.start())
+            elif _VIRTUAL_TABLE.match(s, m.end()):
+                add(start_line, s, m.start(), "query-join-virtual-table",
+                    "соединение с виртуальной таблицей: СУБД часто ошибается с планом — выбери её с "
+                    "параметрами во временную таблицу (ПОМЕСТИТЬ, ИНДЕКСИРОВАТЬ ПО) и соединяй с ней")
+        for m in _SUBQUERY.finditer(s):   # ИЗ (ВЫБРАТЬ …) КАК Т ЛЕВОЕ СОЕДИНЕНИЕ …
+            _, end = _call_args(s, m.start() + 1)
+            if re.match(r"\s*(?:(?:КАК|AS)\s+)?\w+\s+(?:(?:ЛЕВОЕ|ПРАВОЕ|ПОЛНОЕ|ВНУТРЕННЕЕ|ВНЕШНЕЕ|LEFT|RIGHT|"
+                        r"FULL|INNER|OUTER)\s+)*(?:СОЕДИНЕНИЕ|JOIN)\b", s[end:end + 300], re.IGNORECASE):
+                flagged.add(m.start())
+        for pos in sorted(flagged):
+            add(start_line, s, pos, "query-join-subquery",
+                "соединение с вложенным запросом: стандарт 1С это запрещает, план запроса непредсказуем — "
+                "вынеси вложенный запрос (и ОБЪЕДИНИТЬ в нём) во временную таблицу с индексом по полям соединения")
     return out
 
 
@@ -698,6 +781,7 @@ def _trap_findings(lines, procs, comments, strings, filename):
                    WARNING)
            for ln, c in comments.items() if _DASH.search(c)]
     out += _query_alias_findings(strings, filename)
+    out += _query_table_findings(strings, filename)
     out += _form_items_findings(lines, procs, filename)
     out += _module_method_findings(lines, filename)
     out += [Finding(filename, ln, "avro-date-arithmetic",
@@ -753,6 +837,48 @@ def scan_text(text: str, filename: str = "<text>") -> list:
     return sorted(findings + bad, key=lambda f: f.line)
 
 
+_DCS_PARAM = re.compile(r"<(?:\w+:)?parameter>\s*<(?:\w+:)?name>(\w+)<")
+_DCS_NO_AUTOFILL = re.compile(r"<(?:\w+:)?autoFillFields>\s*false", re.IGNORECASE)
+_DCS_QUERY = re.compile(r"<(?:\w+:)?query>(.*?)</(?:\w+:)?query>", re.DOTALL)
+
+
+def scan_dcs_text(text: str, filename: str = "<dcs>") -> list:
+    """Запросы наборов данных схемы СКД."""
+    queries = [(text.count("\n", 0, m.start(1)) + 1, html.unescape(m.group(1)))
+               for m in _DCS_QUERY.finditer(text)]
+    findings = _query_alias_findings(queries, filename) + _query_table_findings(queries, filename, joins=True)
+    params = {p.lower() for p in _DCS_PARAM.findall(text)}
+    if not _DCS_NO_AUTOFILL.search(text) and ({"началопериода", "конецпериода"} <= params
+                                              or {"beginofperiod", "endofperiod"} <= params):
+        # shortcut: заполнен ли период при запуске, по схеме не видно — это проверяет человек
+        findings = [f for f in findings if f.code != "query-turnovers-unbounded"]
+    for start, q in queries:
+        lines, comments = [], {}
+        for no, line in enumerate(q.split("\n"), start=1):
+            code, sep, comment = line.partition("//")
+            lines.append(code)
+            if sep:
+                comments[no] = comment.rstrip("\r")
+        ignores, bad = _ignores(comments, lines, filename)
+        findings = [f for f in findings if f.code not in ignores.get(f.line - start + 1, ())]
+        for f in bad:
+            f.line += start - 1
+        findings += bad
+    return sorted(findings, key=lambda f: f.line)
+
+
+def _is_dcs(path: Path) -> bool:
+    if path.suffix.lower() == ".dcs":
+        return True
+    if path.name.lower() != "template.xml":
+        return False
+    try:
+        with path.open("rb") as f:
+            return b"DataCompositionSchema" in f.read(400)
+    except OSError:
+        return False
+
+
 def scan_file(path: Path) -> list:
     try:
         text = path.read_text(encoding="utf-8-sig")
@@ -761,15 +887,16 @@ def scan_file(path: Path) -> list:
             text = path.read_text(encoding="cp1251")
         except OSError:
             return []
-    return scan_text(text, str(path))
+    return (scan_text if path.suffix.lower() == ".bsl" else scan_dcs_text)(text, str(path))
 
 
 def _iter_bsl(paths):
     for p in paths:
         p = Path(p)
         if p.is_dir():
-            yield from sorted(p.rglob("*.bsl"))
-        elif p.suffix.lower() == ".bsl" and p.is_file():
+            yield from sorted(f for f in p.rglob("*") if f.suffix.lower() in (".bsl", ".dcs", ".xml")
+                              and (f.suffix.lower() == ".bsl" or _is_dcs(f)))
+        elif p.is_file() and (p.suffix.lower() == ".bsl" or _is_dcs(p)):
             yield p
 
 
@@ -785,7 +912,7 @@ def main(argv=None) -> int:
         prog="bsl_guard",
         description="Детектор граблей BSL: обращение к БД в цикле, несуществующий метод "
                     "общего модуля, псевдоним-ключевое слово в запросе и др.")
-    ap.add_argument("paths", nargs="+", help="файлы .bsl или каталоги")
+    ap.add_argument("paths", nargs="+", help="файлы .bsl, схемы СКД (.dcs, Template.xml) или каталоги")
     ap.add_argument("--json", action="store_true", help="вывод в JSON")
     ap.add_argument("--quiet", action="store_true", help="без вывода, только exit")
     ns = ap.parse_args(argv)
