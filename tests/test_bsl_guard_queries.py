@@ -30,28 +30,22 @@ def test_turnovers_with_any_bound_are_silent():
         assert dcs(f"ВЫБРАТЬ 1 ИЗ РегистрНакопления.Продажи.Обороты({args}) КАК Т") == [], args
 
 
-def test_dcs_standard_period_parameters_are_filled_by_composer():
+def test_dcs_declared_period_alone_does_not_silence_warning() -> None:
     q = "ВЫБРАТЬ 1 ИЗ РегистрНакопления.П.Обороты(, , Регистратор, ) КАК Т"
     params = "".join(f"<parameter>\n<name>{n}</name></parameter>" for n in ("НачалоПериода", "КонецПериода"))
     codes = lambda text: [f.code for f in g.scan_dcs_text(text)]  # noqa: E731
-    assert codes(HEAD + q + "</query></dataSet>" + params) == []
+    assert codes(HEAD + q + "</query></dataSet>" + params) == ["query-turnovers-unbounded"]
     assert codes(HEAD + q + "</query><autoFillFields>false</autoFillFields></dataSet>" + params) == [
         "query-turnovers-unbounded"]
 
 
-def test_dcs_period_is_judged_per_data_set():
-    """Два набора, автозаполнение выключено у одного: предупреждение остаётся у него и только у него."""
+def test_dcs_period_is_judged_per_data_set() -> None:
+    """Явный период в одном наборе не ограничивает запрос другого набора."""
     params = "".join(f"<parameter>\n<name>{n}</name></parameter>" for n in ("НачалоПериода", "КонецПериода"))
-    q = "ВЫБРАТЬ 1 ИЗ\nРегистрНакопления.{}.Обороты(, , Регистратор, ) КАК Т</query>{}</dataSet>\n"
-    off = "<autoFillFields>false</autoFillFields>"
-    for flags, expected in ((("", off), ["Второй"]), ((off, ""), ["Первый"]), ((off, off), ["Первый", "Второй"]),
-                            (("", ""), [])):
-        text = (HEAD + q.format("Первый", flags[0]) + "<dataSet><query>" + q.format("Второй", flags[1])
-                + params + "</DataCompositionSchema>")
-        lines = text.split("\n")
-        found = g.scan_dcs_text(text)
-        assert {f.code for f in found} <= {"query-turnovers-unbounded"}
-        assert [n for f in found for n in ("Первый", "Второй") if f".{n}." in lines[f.line - 1]] == expected, flags
+    q = "ВЫБРАТЬ 1 ИЗ\nРегистрНакопления.{}.Обороты({}, {}, Регистратор, ) КАК Т</query></dataSet>\n"
+    text = (HEAD + q.format("Первый", "&amp;НачалоПериода", "&amp;КонецПериода") + "<dataSet><query>"
+            + q.format("Второй", "", "") + params + "</DataCompositionSchema>")
+    assert [(f.code, f.line) for f in g.scan_dcs_text(text)] == [("query-turnovers-unbounded", 7)]
 
 
 def test_join_with_subquery_both_sides():
@@ -77,6 +71,24 @@ def test_ignore_with_reason_in_query_comment():
     q = ("ВЫБРАТЬ 1 ИЗ РегистрНакопления.П.Обороты(, , Регистратор, ) КАК Т "
          "// bsl-guard: ignore query-turnovers-unbounded - регистр на сто записей")
     assert dcs(q) == []
+
+
+def test_dcs_ignore_does_not_hide_warning_from_peer_on_same_line() -> None:
+    query = "ВЫБРАТЬ 1 ИЗ РегистрНакопления.П.Обороты(, , Регистратор, ) КАК Т"
+    ignored = query + " // bsl-guard: ignore query-turnovers-unbounded - стенд"
+    xml = HEAD + ignored + "</query></dataSet><dataSet><query>" + query + "</query></dataSet></DataCompositionSchema>"
+    assert [(f.code, f.line) for f in g.scan_dcs_text(xml)] == [("query-turnovers-unbounded", 4)]
+
+
+def test_dcs_alias_check_distinguishes_literals_from_query_syntax() -> None:
+    assert dcs('ВЫБРАТЬ "КАК Где" КАК Название') == []
+    assert dcs('ВЫБРАТЬ "текст // ещё текст" КАК Где') == [("query-alias-keyword", 4)]
+
+
+def test_dcs_skips_commented_queries_and_preserves_active_line_numbers() -> None:
+    xml = ("<DataCompositionSchema>\n<!--\n<query>ВЫБРАТЬ 1 КАК Где</query>\n-->\n"
+           "<dataSet><query>ВЫБРАТЬ 1 КАК Где</query></dataSet>\n</DataCompositionSchema>")
+    assert [(f.code, f.line) for f in g.scan_dcs_text(xml)] == [("query-alias-keyword", 5)]
 
 
 def test_template_xml_is_scanned_only_for_dcs(tmp_path):

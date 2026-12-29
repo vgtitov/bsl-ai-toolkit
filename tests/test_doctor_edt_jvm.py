@@ -47,3 +47,13 @@ def test_product_name_of_unexpected_type_does_not_break(tmp_path):
     p.write_text(json.dumps({"data": [{"name": 5, "args": [1, doctor.EDT_BAD_JVM_FLAG]}, {"args": []}]}), encoding="utf-8")
     [(level, _, text)] = doctor.check_edt_jvm_flags(p)
     assert level == doctor.WARN and "у 5 " in text
+
+
+def test_invalid_product_does_not_hide_flag_in_other_product(tmp_path: Path) -> None:
+    p = tmp_path / "products.json"
+    p.write_text(json.dumps({"data": [None, {"name": "Synthetic EDT", "args": ["-XX:+UseStringDeduplication"]}]}),
+                 encoding="utf-8")
+    results = doctor.check_edt_jvm_flags(p)
+    assert [level for level, _, _ in results] == [doctor.WARN, doctor.WARN]
+    assert any("products.json" in text for _, _, text in results)
+    assert any("Synthetic EDT" in text and "-XX:+UseStringDeduplication" in text for _, _, text in results)

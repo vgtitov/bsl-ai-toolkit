@@ -26,8 +26,8 @@
    - wait-jobs-returns-early — `ФоновыеЗадания.ОжидатьЗавершенияВыполнения` вне цикла;
    - tristate-as-boolean — `Не Элементы.X.АвтоОтметкаНезаполненного` (значение «Авто»);
    - mail-ignores-copy-lock — отправка почты БСП без проверки блокировки внешних ресурсов;
-   - query-turnovers-unbounded — `Обороты(, , Регистратор, )`: ни периода, ни отбора. В схеме
-     СКД молчит, если есть параметры НачалоПериода и КонецПериода: их подставит автозаполнение.
+   - query-turnovers-unbounded — `Обороты(, , Регистратор, )`: ни периода, ни отбора в вызове.
+     Объявление параметров СКД само по себе не подтверждает, что запрос их применяет.
 3. Запросы схем СКД (Template.dcs, Template.xml): BSL LS их не читает. Кроме
    query-turnovers-unbounded — то, что в модулях ловит BSL LS (JoinWithSubQuery,
    JoinWithVirtualTable), предупреждения:
@@ -837,35 +837,35 @@ def scan_text(text: str, filename: str = "<text>") -> list:
     return sorted(findings + bad, key=lambda f: f.line)
 
 
-_DCS_PARAM = re.compile(r"<(?:\w+:)?parameter>\s*<(?:\w+:)?name>(\w+)<")
-_DCS_NO_AUTOFILL = re.compile(r"<(?:\w+:)?autoFillFields>\s*false", re.IGNORECASE)
 _DCS_QUERY = re.compile(r"<(?:\w+:)?query>(.*?)</(?:\w+:)?query>", re.DOTALL)
+_DCS_XML_MARKUP = re.compile(r"<!\[CDATA\[.*?\]\]>|(?P<comment><!--.*?-->)", re.DOTALL)
+_DCS_QUERY_NOISE = re.compile(r'"(?:[^"]|"")*"|//(?P<comment>[^\r\n]*)')
+
+
+def _blank_dcs_span(value: str) -> str:
+    """Замещает текст пробелами, сохраняя исходные позиции и номера строк."""
+    return re.sub(r"[^\r\n]", " ", value)
 
 
 def scan_dcs_text(text: str, filename: str = "<dcs>") -> list:
     """Запросы наборов данных схемы СКД."""
-    found = list(_DCS_QUERY.finditer(text))
-    queries = [(text.count("\n", 0, m.start(1)) + 1, html.unescape(m.group(1))) for m in found]
-    findings = _query_alias_findings(queries, filename)
-    params = {p.lower() for p in _DCS_PARAM.findall(text)}
-    period = {"началопериода", "конецпериода"} <= params or {"beginofperiod", "endofperiod"} <= params
-    for i, m in enumerate(found):
-        own = _query_table_findings([queries[i]], filename, joins=True)
-        # автозаполнение — свойство набора, пишется после его запроса: смотрим до запроса следующего набора
-        tail = text[m.end():found[i + 1].start() if i + 1 < len(found) else len(text)]
-        if period and not _DCS_NO_AUTOFILL.search(tail):
-            # shortcut: заполнен ли период при запуске, по схеме не видно — это проверяет человек
-            own = [f for f in own if f.code != "query-turnovers-unbounded"]
-        findings += own
+    text = _DCS_XML_MARKUP.sub(lambda m: _blank_dcs_span(m[0]) if m["comment"] else m[0], text)
+    queries = [(text.count("\n", 0, m.start(1)) + 1, html.unescape(m.group(1)))
+               for m in _DCS_QUERY.finditer(text)]
+    findings = []
     for start, q in queries:
-        lines, comments = [], {}
-        for no, line in enumerate(q.split("\n"), start=1):
-            code, sep, comment = line.partition("//")
-            lines.append(code)
-            if sep:
-                comments[no] = comment.rstrip("\r")
-        ignores, bad = _ignores(comments, lines, filename)
-        findings = [f for f in findings if f.code not in ignores.get(f.line - start + 1, ())]
+        comments: dict[int, str] = {}
+
+        def blank_query_match(match: re.Match[str]) -> str:
+            if match["comment"] is not None:
+                comments[q.count("\n", 0, match.start()) + 1] = match["comment"]
+            return _blank_dcs_span(match[0])
+
+        code = _DCS_QUERY_NOISE.sub(blank_query_match, q)
+        scope = [(start, code)]
+        query_findings = _query_alias_findings(scope, filename) + _query_table_findings(scope, filename, joins=True)
+        ignores, bad = _ignores(comments, code.split("\n"), filename)
+        findings.extend(f for f in query_findings if f.code not in ignores.get(f.line - start + 1, ()))
         for f in bad:
             f.line += start - 1
         findings += bad
