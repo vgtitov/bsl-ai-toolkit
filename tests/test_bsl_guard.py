@@ -4,9 +4,12 @@
 в Пока/Для). Запуск:  python -m pytest -q tests/test_bsl_guard.py
 """
 import importlib
+import json
 import os
 import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -602,6 +605,97 @@ def test_extra_root_is_found_in_repo_or_reported(tmp_path, monkeypatch, capsys):
     assert m.main([str(caller)]) == 0 and "НЕ проверены" in capsys.readouterr().out
     base = _edt_module(_edt_root(tmp_path, "y/src"), "ОбщийМодуль2", "Процедура П() Экспорт\nКонецПроцедуры\n")
     assert m.scan_paths([base]) == []                    # не расширение: переменная к нему не относится
+
+
+@pytest.mark.parametrize("layout", ["edt", "configurator"])
+def test_primary_src_fallback_still_blocks_missing_method(tmp_path, monkeypatch, layout: str) -> None:
+    monkeypatch.delenv("BSL_GUARD_EXTRA_ROOTS", raising=False)
+    if layout == "edt":
+        root = _edt_root(tmp_path, "project")
+        _edt_module(root / "src", "ОбщийМодуль1", _LIB)
+        caller = _edt_module(root / "src", "Вызовы", _CALLS)
+    else:
+        (tmp_path / "Configuration.xml").write_text("<x/>", encoding="utf-8")
+        modules = tmp_path / "src" / "CommonModules"
+        for name, body in (("ОбщийМодуль1", _LIB), ("Вызовы", _CALLS)):
+            caller = modules / name / "Ext" / "Module.bsl"
+            caller.parent.mkdir(parents=True)
+            (modules / f"{name}.xml").write_text("<CommonModule/>", encoding="utf-8")
+            caller.write_text(body, encoding="utf-8")
+    m = _mod()
+    assert m.main([str(caller), "--quiet"]) == 1
+    assert [(f.line, f.severity) for f in m.scan_paths([caller]) if f.code == "unknown-module-method"] == [
+        (4, "error"), (5, "error")]
+
+
+@pytest.mark.parametrize("kind", ["unrelated", "extension", "metadata_only", "empty"])
+def test_extra_root_rejects_unusable_discovery(tmp_path, monkeypatch, kind: str) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", "Процедура П()\n    ОбщийМодуль1.Есть(1);\nКонецПроцедуры\n")
+    if kind == "empty":
+        (tmp_path / "repo" / "CommonModules").mkdir(parents=True)
+    else:
+        found = (tmp_path / "repo" / "sample" / "src" if kind == "unrelated" else
+                 _edt_root(tmp_path, "repo/sample/src", extension=kind == "extension"))
+        if kind == "metadata_only":
+            md = found / "CommonModules" / "ОбщийМодуль1" / "ОбщийМодуль1.mdo"
+            md.parent.mkdir(parents=True)
+            md.write_text("<CommonModule/>", encoding="utf-8")
+        else:
+            _edt_module(found, "ОбщийМодуль1", "Процедура Иная() Экспорт\nКонецПроцедуры\n")
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(tmp_path / "repo"))
+    assert [(f.code, f.severity) for f in _mod().scan_paths([caller])] == [("extra-root-unusable", "warning")]
+
+
+def test_extra_root_finds_nested_base_past_empty_shallow_directory(tmp_path, monkeypatch) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", _CALLS)
+    (tmp_path / "repo" / "CommonModules").mkdir(parents=True)
+    _edt_module(_edt_root(tmp_path, "repo/src/base/src"), "ОбщийМодуль1", _LIB)
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(tmp_path / "repo"))
+    assert [(f.code, f.line, f.severity) for f in _mod().scan_paths([caller])] == [
+        ("unknown-module-method", 4, "warning"), ("unknown-module-method", 5, "warning")]
+
+
+def test_extra_root_respects_configuration_marker_above_source(tmp_path, monkeypatch) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", _CALLS)
+    base = _edt_root(tmp_path, "repo/src/base")
+    _edt_module(base / "src", "ОбщийМодуль1", _LIB)
+    other_ext = _edt_root(tmp_path, "repo/src/other", extension=True)
+    _edt_module(other_ext / "src", "ОбщийМодуль1", "Процедура НетТакогоМетода() Экспорт\nКонецПроцедуры\n")
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(tmp_path / "repo"))
+    assert [(f.code, f.line, f.severity) for f in _mod().scan_paths([caller])] == [
+        ("unknown-module-method", 4, "warning"), ("unknown-module-method", 5, "warning")]
+
+
+def test_explicit_extra_sources_skip_module_without_body(tmp_path, monkeypatch) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", (
+        "Процедура П()\n    ОбщийМодуль1.Нет();\n    БезИсходника.Есть();\nКонецПроцедуры\n"))
+    explicit = tmp_path / "source only"
+    _edt_module(explicit, "ОбщийМодуль1", _LIB)
+    md = explicit / "CommonModules" / "БезИсходника" / "БезИсходника.mdo"
+    md.parent.mkdir(parents=True)
+    md.write_text("<CommonModule/>", encoding="utf-8")
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(explicit))
+    assert [(f.code, f.line, f.severity) for f in _mod().scan_paths([caller])] == [
+        ("unknown-module-method", 2, "warning")]
+
+
+def test_mixed_extra_roots_report_only_unusable_directory(tmp_path, monkeypatch, capsys) -> None:
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "Вызовы", "Процедура П()\n    ОбщийМодуль1.Нет();\nКонецПроцедуры\n")
+    good = _edt_root(tmp_path, "good/src")
+    _edt_module(good, "ОбщийМодуль1", _LIB)
+    missing = tmp_path / "missing"
+    monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", os.pathsep.join(map(str, (missing, good))))
+    assert _mod().main([str(caller), "--json"]) == 0
+    items = json.loads(capsys.readouterr().out)
+    assert [(item["code"], item["severity"]) for item in items] == [
+        ("unknown-module-method", "warning"), ("extra-root-unusable", "warning")]
+    assert str(missing) in items[1]["message"]
+    assert "из этого каталога НЕ проверены" in items[1]["message"]
 
 
 def test_extra_roots_ignored_outside_extension(tmp_path, monkeypatch):

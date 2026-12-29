@@ -454,10 +454,14 @@ def _form_items_findings(lines, procs, filename):
 
 # ---- индекс экспортных методов общих модулей ------------------------------------
 
+def _has_configuration(root: Path) -> bool:
+    return (root / "Configuration" / "Configuration.mdo").is_file() or (root / "Configuration.xml").is_file()
+
+
 def _project_root(path: Path):
     """Корень исходников: каталог с Configuration/Configuration.mdo (EDT) или Configuration.xml."""
     for d in path.parents:
-        if (d / "Configuration" / "Configuration.mdo").is_file() or (d / "Configuration.xml").is_file():
+        if _has_configuration(d):
             return d
     return None
 
@@ -486,7 +490,7 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _root_modules(root: Path) -> dict:
+def _root_modules(root: Path, *, require_source: bool = False) -> dict:
     """{модуль в нижнем регистре: (имя, свой ли, {метод: экспорт})} для одного корня.
 
     Свой — модуль конфигурации или собственный модуль расширения. Заимствованный
@@ -514,6 +518,9 @@ def _root_modules(root: Path) -> dict:
         elif d.suffix.lower() == ".xml" and d.is_file():                       # Конфигуратор
             md, bsl = d, base / d.stem / "Ext" / "Module.bsl"
         else:
+            continue
+        # Неполная выгрузка extra-корня не подтверждает, что перечисленные в ней методы исчерпывающие.
+        if require_source and not (bsl.is_file() and os.access(md, os.R_OK) and os.access(bsl, os.R_OK)):
             continue
         try:
             stamp = [md.stat().st_mtime_ns, bsl.stat().st_mtime_ns if bsl.is_file() else 0]
@@ -554,20 +561,32 @@ def _is_extension(root: Path) -> bool:
     return False
 
 
-def _extra_root(path: Path):
-    """Каталог исходников по корню из BSL_GUARD_EXTRA_ROOTS: сам, `src` или единственный в каталоге репозитория
-    (`src/<конфигурация>/src`). Не нашли или нашли несколько — None и причина: молчать нельзя, иначе человек
-    считает, что методы сверены."""
-    for r in (path, path / "src"):
-        if (r / "CommonModules").is_dir():
-            return r
-    found = sorted({d.parent for mask in ("*", "*/src", "src/*", "src/*/src") for d in path.glob(mask + "/CommonModules")
-                    if d.is_dir()})
+def _extra_root_modules(path: Path) -> dict:
+    """Индекс явного каталога или единственной пригодной основной конфигурации в репозитории."""
+    def descriptor_root(source: Path) -> Path:
+        # У проекта с модулями в src маркер может лежать уровнем выше.
+        return source.parent if source.name == "src" and not _has_configuration(source) else source
+
+    def usable(root: Path) -> dict:
+        return {} if _is_extension(descriptor_root(root)) else _root_modules(root, require_source=True)
+
+    # Явный каталог исходников может быть частичной выгрузкой без Configuration.xml/.mdo.
+    direct = usable(path)
+    if direct:
+        return direct
+    candidates = {d.parent for mask in ("*", "*/src", "src/*", "src/*/src") for d in path.glob(mask + "/CommonModules")
+                  if d.is_dir() and _has_configuration(descriptor_root(d.parent))}
+    found = {r: mods for r in sorted(candidates) if (mods := usable(r))}
     if len(found) == 1:
-        return found[0]
+        return next(iter(found.values()))
+    if not found and not _has_configuration(path / "src"):
+        # Прежняя поддержка явного каталога проекта с частичными исходниками в src.
+        wrapped = usable(path / "src")
+        if wrapped:
+            return wrapped
     _ROOT_PROBLEMS[path] = ("там несколько конфигураций, укажи одну: " + ", ".join(map(str, found)) if found
-                            else "каталога CommonModules там нет, укажи каталог исходников конфигурации")
-    return None
+                            else "не найдены пригодные исходники общих модулей основной конфигурации")
+    return {}
 
 
 def _modules_index(root: Path) -> dict:
@@ -584,12 +603,12 @@ def _modules_index(root: Path) -> dict:
     if key in _INDEX_CACHE:
         return _INDEX_CACHE[key]
     merged, root_own = {}, set()
-    for i, r in enumerate([root, *extra]):
-        if i:
-            r = _extra_root(r)
-            if r is None:
-                continue
-        for low, (name, own, methods) in _root_modules(r).items():
+    primary = root
+    if not (root / "CommonModules").is_dir() and (root / "src" / "CommonModules").is_dir():
+        primary = root / "src"
+    for i, r in enumerate([primary, *extra]):
+        index = _extra_root_modules(r) if i else _root_modules(r)
+        for low, (name, own, methods) in index.items():
             if i == 0 and own:
                 root_own.add(low)
             _, was_own, was, _ = merged.get(low, (name, False, {}, False))
@@ -1005,7 +1024,7 @@ def scan_paths(paths) -> list:
     for f in _iter_bsl(paths):
         findings.extend(scan_file(f))
     findings += [Finding("BSL_GUARD_EXTRA_ROOTS", 0, "extra-root-unusable",
-                         f"{root}: {why}. Методы общих модулей основной конфигурации НЕ проверены", WARNING)
+                         f"{root}: {why}. Методы общих модулей из этого каталога НЕ проверены", WARNING)
                  for root, why in _ROOT_PROBLEMS.items()]
     return findings
 
