@@ -246,7 +246,11 @@ def check_edt_jvm_flags(products=None):
         return []                                   # лаунчера EDT нет — нечего проверять
     except (OSError, ValueError) as e:
         return [(WARN, "EDT: аргументы JVM", f"не смог прочитать {products} ({type(e).__name__})")]
-    bad = [p.get("name", "?") for p in data.get("data", []) if EDT_BAD_JVM_FLAG in (p.get("args") or [])]
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not all(isinstance(p, dict) and isinstance(p.get("args"), list) for p in items):
+        return [(WARN, "EDT: аргументы JVM", f"структура {products} не такая, как ожидалось (data — список продуктов, "
+                                             f"args — список): проверь флаг {EDT_BAD_JVM_FLAG} вручную")]
+    bad = [str(p.get("name") or "?") for p in items if EDT_BAD_JVM_FLAG in p["args"]]
     if bad:
         return [(WARN, "EDT: аргументы JVM",
                  f"{EDT_BAD_JVM_FLAG} у {', '.join(bad)} — с ним EDT периодически падает (JDK-8333356, "

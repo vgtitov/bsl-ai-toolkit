@@ -844,14 +844,19 @@ _DCS_QUERY = re.compile(r"<(?:\w+:)?query>(.*?)</(?:\w+:)?query>", re.DOTALL)
 
 def scan_dcs_text(text: str, filename: str = "<dcs>") -> list:
     """Запросы наборов данных схемы СКД."""
-    queries = [(text.count("\n", 0, m.start(1)) + 1, html.unescape(m.group(1)))
-               for m in _DCS_QUERY.finditer(text)]
-    findings = _query_alias_findings(queries, filename) + _query_table_findings(queries, filename, joins=True)
+    found = list(_DCS_QUERY.finditer(text))
+    queries = [(text.count("\n", 0, m.start(1)) + 1, html.unescape(m.group(1))) for m in found]
+    findings = _query_alias_findings(queries, filename)
     params = {p.lower() for p in _DCS_PARAM.findall(text)}
-    if not _DCS_NO_AUTOFILL.search(text) and ({"началопериода", "конецпериода"} <= params
-                                              or {"beginofperiod", "endofperiod"} <= params):
-        # shortcut: заполнен ли период при запуске, по схеме не видно — это проверяет человек
-        findings = [f for f in findings if f.code != "query-turnovers-unbounded"]
+    period = {"началопериода", "конецпериода"} <= params or {"beginofperiod", "endofperiod"} <= params
+    for i, m in enumerate(found):
+        own = _query_table_findings([queries[i]], filename, joins=True)
+        # автозаполнение — свойство набора, пишется после его запроса: смотрим до запроса следующего набора
+        tail = text[m.end():found[i + 1].start() if i + 1 < len(found) else len(text)]
+        if period and not _DCS_NO_AUTOFILL.search(tail):
+            # shortcut: заполнен ли период при запуске, по схеме не видно — это проверяет человек
+            own = [f for f in own if f.code != "query-turnovers-unbounded"]
+        findings += own
     for start, q in queries:
         lines, comments = [], {}
         for no, line in enumerate(q.split("\n"), start=1):

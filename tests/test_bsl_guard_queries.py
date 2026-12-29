@@ -39,6 +39,21 @@ def test_dcs_standard_period_parameters_are_filled_by_composer():
         "query-turnovers-unbounded"]
 
 
+def test_dcs_period_is_judged_per_data_set():
+    """Два набора, автозаполнение выключено у одного: предупреждение остаётся у него и только у него."""
+    params = "".join(f"<parameter>\n<name>{n}</name></parameter>" for n in ("НачалоПериода", "КонецПериода"))
+    q = "ВЫБРАТЬ 1 ИЗ\nРегистрНакопления.{}.Обороты(, , Регистратор, ) КАК Т</query>{}</dataSet>\n"
+    off = "<autoFillFields>false</autoFillFields>"
+    for flags, expected in ((("", off), ["Второй"]), ((off, ""), ["Первый"]), ((off, off), ["Первый", "Второй"]),
+                            (("", ""), [])):
+        text = (HEAD + q.format("Первый", flags[0]) + "<dataSet><query>" + q.format("Второй", flags[1])
+                + params + "</DataCompositionSchema>")
+        lines = text.split("\n")
+        found = g.scan_dcs_text(text)
+        assert {f.code for f in found} <= {"query-turnovers-unbounded"}
+        assert [n for f in found for n in ("Первый", "Второй") if f".{n}." in lines[f.line - 1]] == expected, flags
+
+
 def test_join_with_subquery_both_sides():
     right = ("ВЫБРАТЬ 1 ИЗ Документ.А КАК А\nЛЕВОЕ СОЕДИНЕНИЕ (ВЫБРАТЬ Б.X ИЗ Б КАК Б ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Г.X ИЗ Г КАК Г) КАК П"
              "\nПО А.X = П.X")
