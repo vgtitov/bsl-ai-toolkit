@@ -14,7 +14,9 @@ _spec = importlib.util.spec_from_file_location("onec_cleanup", ROOT / "scripts" 
 m = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(m)
 
-OLD, FRESH, BUSY = ("11111111-2222-3333-4444-55555555555" + c for c in "123")
+OLD = "11111111-2222-3333-4444-555555555551"
+FRESH = "11111111-2222-3333-4444-555555555552"
+BUSY = "11111111-2222-3333-4444-555555555553"
 GB = 2 ** 30
 
 
