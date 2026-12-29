@@ -165,7 +165,8 @@ def b64_from_report(report: str) -> bytes:
     """Двоичные данные из отчёта сценария: между маркерами, переводы строк и хвост раннера не мешают."""
     m = re.search(re.escape(B64_BEGIN) + r"\s*([A-Za-z0-9+/=\s]*?)\s*" + re.escape(B64_END), report)
     if not m:
-        raise ApplyError("в отчёте сценария нет двоичных данных между маркерами:\n" + report[-1500:])
+        # содержимое отчёта не показываем: в нём может быть сам файл обработки
+        raise ApplyError(f"в отчёте сценария нет двоичных данных между маркерами (длина отчёта {len(report)})")
     return base64.b64decode(re.sub(r"\s", "", m.group(1)), validate=True)
 
 
@@ -184,7 +185,11 @@ def update_scenario(object_name: str, data: bytes, *, file_name: str, is_report:
 
 def _smoke(r, ib, user, pwd, scenario: str, *, epf: str, workdir: str, timeout: int) -> str:
     from onec_metadata.apply.smoke import run_smoke  # smoke тянет external → не грузить при импорте bsp
-    return run_smoke(r, ib, user, pwd, scenario_text=scenario, epf=epf, workdir=workdir, timeout=timeout)
+    try:
+        return run_smoke(r, ib, user, pwd, scenario_text=scenario, epf=epf, workdir=workdir, timeout=timeout)
+    except ApplyError as e:
+        # платформа цитирует строку сценария с ошибкой, а в ней — файл обработки в base64
+        raise ApplyError(re.sub(r"[A-Za-z0-9+/=]{100,}", "<данные>", str(e))) from None
 
 
 def list_external(r, ib: str, user: str, pwd: str, *, epf: str, workdir: str, flt: str = "",
@@ -233,5 +238,5 @@ def update_external(r, ib: str, user: str, pwd: str, *, data: bytes, object_name
     got = hashlib.sha256(fetch_external(r, ib, user, pwd, object_name=object_name, **kw)).hexdigest()
     if got != want:
         raise ApplyError(f"после обновления в базе другой файл: sha256 {got[:16]} вместо {want[:16]}; "
-                         f"прежняя версия — {backup}\n{report}")
+                         f"прежняя версия — {backup}")
     return UpdateResult(True, backup, want, report)

@@ -212,6 +212,15 @@ def _run_watched(r: RunnerLike, cmd: str, *, timeout: int, log: str, stall: int,
         raise box["err"]
 
 
+def _remove_quietly(r: RunnerLike, *paths: str) -> None:
+    """Уборка не должна подменить собой исходную ошибку прогона."""
+    for path in paths:
+        try:
+            r.remove(path)
+        except Exception as e:
+            print(f"[warn] не удалён временный файл {path}: {type(e).__name__}", file=sys.stderr)
+
+
 def run_smoke(r: RunnerLike, ib: str, user: str, pwd: str, *,
               scenario_text: str, epf: str, workdir: str,
               timeout: int = 900, stall: int | None = None) -> str:
@@ -237,6 +246,9 @@ def run_smoke(r: RunnerLike, ib: str, user: str, pwd: str, *,
         local = Path(f.name)
     try:
         r.put(local, scenario.replace("\\", "/"))
+    except BaseException:
+        _remove_quietly(r, scenario)          # копия могла лечь частично
+        raise
     finally:
         local.unlink(missing_ok=True)
 
@@ -249,20 +261,21 @@ def run_smoke(r: RunnerLike, ib: str, user: str, pwd: str, *,
     cmd = enterprise_cmd(ib, user, pwd, epf, f"{scenario};{result}", log)
     cache_before = client_cache_bytes()
     try:
-        _run_watched(r, cmd, timeout=timeout, log=log, stall=stall)
-    except subprocess.TimeoutExpired:
-        grew = client_cache_bytes() - cache_before
-        progress = ""
-        if grew > 0:
-            progress = ("\nСеанс НЕ завис: за это время клиентский кэш конфигурации вырос "
-                        f"на {grew // (1024 * 1024)} МБ. Он строится и накапливается между "
-                        "прогонами — дайте больше времени либо гоняйте раннер на сервере "
-                        "через --host.")
-        raise ApplyError(f"smoke: сеанс не завершился за {timeout} с.{progress}\n"
-                         f"{_HANG_HINT}\ncmd: {mask_password(cmd)}") from None
-    content = r.read_text(result, timeout=60)
-    for done in (scenario, result):
-        r.remove(done)
+        try:
+            _run_watched(r, cmd, timeout=timeout, log=log, stall=stall)
+        except subprocess.TimeoutExpired:
+            grew = client_cache_bytes() - cache_before
+            progress = ""
+            if grew > 0:
+                progress = ("\nСеанс НЕ завис: за это время клиентский кэш конфигурации вырос "
+                            f"на {grew // (1024 * 1024)} МБ. Он строится и накапливается между "
+                            "прогонами — дайте больше времени либо гоняйте раннер на сервере "
+                            "через --host.")
+            raise ApplyError(f"smoke: сеанс не завершился за {timeout} с.{progress}\n"
+                             f"{_HANG_HINT}\ncmd: {mask_password(cmd)}") from None
+        content = r.read_text(result, timeout=60)
+    finally:                                  # и при сбое раннера: в сценарии и результате — данные базы
+        _remove_quietly(r, scenario, result)
 
     if _OK in content:
         return content.split(_OK, 1)[1].strip()

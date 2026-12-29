@@ -117,3 +117,80 @@ def test_update_never_overwrites_existing_backup(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         update(FakeBase(OLD), tmp_path, monkeypatch)
     assert (tmp_path / "b" / "old.epf").read_bytes() == b"first backup"
+
+
+class BrokenRunner:
+    """Раннер, который падает на заданном шаге; помнит, что положили и что убрали."""
+    host = ""
+    shell = True
+
+    def __init__(self, fail, result=""):
+        self.fail, self.result, self.files, self.removed = fail, result, set(), set()
+
+    def put(self, local, remote, timeout=300):
+        self.files.add(remote.replace("/", "\\"))
+        if self.fail == "put":
+            raise RuntimeError("обрыв связи")
+
+    def run(self, cmd, timeout=600):
+        self.files.add(cmd.split(";")[-1].split('"')[0].split(" ")[0])
+        if self.fail == "run":
+            raise RuntimeError("обрыв связи")
+        return 0, ""
+
+    def read_text(self, path, timeout=60):
+        if self.fail == "read":
+            raise RuntimeError("обрыв связи")
+        return self.result
+
+    def makedirs(self, path, timeout=60):
+        pass
+
+    def remove(self, path, timeout=60):
+        self.removed.add(path)
+        if self.fail == "remove":
+            raise RuntimeError("не удаляется")
+
+
+@pytest.mark.parametrize("fail", ["put", "run", "read"])
+def test_runner_failure_leaves_no_temp_files(monkeypatch, tmp_path, fail):
+    import tempfile
+
+    from onec_metadata.apply import smoke
+    local = tmp_path / "local"
+    local.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(local))
+    monkeypatch.setenv("ONEC_1CV8_BIN", "1cv8")
+    monkeypatch.setattr(smoke, "_run_watched", lambda r, cmd, **kw: r.run(cmd))
+    r = BrokenRunner(fail)
+    with pytest.raises(RuntimeError, match="обрыв связи"):
+        bsp.fetch_external(r, r"srv\Base", "u", "p", object_name="Обр", epf="R.epf", workdir=r"D:\wd")
+    scenarios = {f for f in r.files if "smoke_scenario" in f}
+    assert scenarios and scenarios <= r.removed
+    assert fail == "put" or any("smoke_result" in f for f in r.removed)
+    assert list(local.iterdir()) == []                          # локальная копия сценария тоже убрана
+
+
+def test_cleanup_failure_does_not_hide_result(monkeypatch, capsys):
+    from onec_metadata.apply import smoke
+    monkeypatch.setenv("ONEC_1CV8_BIN", "1cv8")
+    monkeypatch.setattr(smoke, "_run_watched", lambda r, cmd, **kw: r.run(cmd))
+    r = BrokenRunner("remove", result="__SMOKE_OK__\n<<B64>>RVBG<<END>>")
+    assert bsp.fetch_external(r, r"srv\Base", "u", "p", object_name="Обр", epf="R.epf", workdir=r"D:\wd") == b"EPF"
+    assert "не удалён временный файл" in capsys.readouterr().err
+
+
+def test_diagnostics_do_not_show_file_or_report(monkeypatch):
+    from onec_metadata.apply import smoke
+    chunk = "QUJD" * 60
+
+    def failed(*a, **k):
+        raise ApplyError(f"smoke: FAIL: {{(80)}}: ДД = Base64Значение(\"{chunk}\"); нет прав\ncmd: 1cv8")
+
+    monkeypatch.setattr(smoke, "run_smoke", failed)
+    with pytest.raises(ApplyError) as e:
+        bsp.fetch_external(None, "ib", "u", "p", object_name="Обр", epf="R", workdir="W")
+    assert chunk[:40] not in str(e.value) and "нет прав" in str(e.value) and "<данные>" in str(e.value)
+    with pytest.raises(ApplyError) as e:
+        bsp.b64_from_report("Иванов И.И. | оклад 100")
+    assert "Иванов" not in str(e.value) and "оклад" not in str(e.value)

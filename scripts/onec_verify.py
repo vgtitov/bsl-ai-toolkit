@@ -309,6 +309,7 @@ def epf_object_name(src: Path) -> str:
 def _epf(a):
     import hashlib
     import subprocess
+    import tempfile
     from datetime import datetime
     stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
     local_work = Path(default_workdir(None)) / "epf"
@@ -323,20 +324,25 @@ def _epf(a):
     if a.action == "diff":
         if len(a.paths) != 2:
             raise SystemExit("epf diff старый.epf новый.epf")
-        d = local_work / f"diff_{stamp}"
-        epf_dump(Path(a.paths[0]).resolve(), d / "old", local_work)
-        epf_dump(Path(a.paths[1]).resolve(), d / "new", local_work)
-        st = subprocess.run(["git", "diff", "--no-index", "--stat", "--", str(d / "old"), str(d / "new")],
-                            capture_output=True, text=True, encoding="utf-8")
-        if st.returncode not in (0, 1):   # 1 — есть отличия; иное — сбой git, а не «отличий нет»
-            raise SystemExit(f"git diff rc={st.returncode}: {st.stderr.strip()}")
-        print(st.stdout or "[ok] отличий нет")
-        if st.stdout:
-            subprocess.run(["git", "--no-pager", "diff", "--no-index", "--", str(d / "old"), str(d / "new")])
+        local_work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="diff_", dir=local_work, ignore_cleanup_errors=True) as tmp:
+            d = Path(tmp)
+            epf_dump(Path(a.paths[0]).resolve(), d / "old", local_work)
+            epf_dump(Path(a.paths[1]).resolve(), d / "new", local_work)
+            st = subprocess.run(["git", "diff", "--no-index", "--stat", "--", str(d / "old"), str(d / "new")],
+                                capture_output=True, text=True, encoding="utf-8")
+            if st.returncode not in (0, 1):   # 1 — есть отличия; иное — сбой git, а не «отличий нет»
+                raise SystemExit(f"git diff rc={st.returncode}: {st.stderr.strip()}")
+            print(st.stdout or "[ok] отличий нет", flush=True)
+            if st.stdout:
+                subprocess.run(["git", "--no-pager", "diff", "--no-index", "--", str(d / "old"), str(d / "new")])
         return
 
     if not a.base:
         raise SystemExit(f"epf {a.action}: нужен --base")
+    # та же проверка, что у остальных команд: имя из реестра и запрет записи без writable = true
+    from ib_registry import resolve_base_args
+    resolve_base_args(a, writes=a.action == "update")
     os.environ["ONEC_1CV8_BIN"] = resolve_bin(a.bin)
     from designer_sync import resolve_cred
     from onec_metadata.apply import bsp
@@ -370,7 +376,11 @@ def _epf(a):
             if not a.epf:
                 raise SystemExit("epf update: нужен --epf новый.epf")
             new = Path(a.epf).resolve()
-            name = a.object or epf_object_name(epf_dump(new, local_work / f"new_{stamp}", local_work))
+            name = a.object
+            if not name:
+                local_work.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix="new_", dir=local_work, ignore_cleanup_errors=True) as tmp:
+                    name = epf_object_name(epf_dump(new, Path(tmp) / "src", local_work))
             key = (a.contour or a.base).replace("\\", "_").upper()
             backup = Path(a.backup_dir or Path("epf_backups") / key) / f"{name}_{stamp}{new.suffix}"
             res = bsp.update_external(r, a.base, user, pwd, data=new.read_bytes(), object_name=name,
