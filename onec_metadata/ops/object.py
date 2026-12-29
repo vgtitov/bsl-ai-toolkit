@@ -85,12 +85,24 @@ class Project:
     prefix: str
     newline: str
 
-    def main_file(self, kind: str, name: str) -> Path:
+    def _kind_dir(self, kind: str, name: str) -> Path:
+        """Каталог вида; имя и путь проверяются здесь, до любого чтения и записи: `..`, разделители и ссылка
+        каталога наружу не должны увести операцию за пределы дерева."""
+        if not re.fullmatch(sk._IDENT, name or ""):
+            raise OpPreconditionError(f"имя объекта '{name}' недопустимо: буква или _, дальше буквы, цифры и _")
         d = self.root / META["kinds"][kind]["dir"]
+        root = self.root.resolve()
+        for path in (d / name, d / f"{name}.xml", d / name / f"{name}.mdo"):
+            if not path.resolve().is_relative_to(root):
+                raise OpPreconditionError(f"{kind}.{name}: {path} ведёт за пределы дерева {root}")
+        return d
+
+    def main_file(self, kind: str, name: str) -> Path:
+        d = self._kind_dir(kind, name)
         return d / name / f"{name}.mdo" if self.fmt == "edt" else d / f"{name}.xml"
 
     def object_paths(self, kind: str, name: str) -> list[Path]:
-        d = self.root / META["kinds"][kind]["dir"]
+        d = self._kind_dir(kind, name)
         return [d / name] if self.fmt == "edt" else [d / f"{name}.xml", d / name]
 
 

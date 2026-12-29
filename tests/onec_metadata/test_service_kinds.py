@@ -387,3 +387,44 @@ def test_cfg_output_equals_platform_export(tmp_path):
         platform = (FIX / "platform_cfg" / rel).read_bytes()
         assert path.read_bytes().startswith(b"\xef\xbb\xbf") and platform.startswith(b"\xef\xbb\xbf")
         assert norm(read(path)) == norm(platform.decode("utf-8")), rel
+
+
+def _snapshot(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _link_dir(link, target):
+    """Ссылка на каталог: junction в Windows (прав администратора не нужно), symlink в остальных."""
+    import os
+    import subprocess
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("fmt", ["edt", "cfg"])
+def test_sources_stay_inside_tree(tmp_path, fmt):
+    """Недопустимое имя или каталог-ссылка наружу: отказ до записи, вне дерева и в нём ничего не меняется."""
+    src = prepared(tmp_path / "in", fmt)
+    obj.add(src, "Document", "Заказ", {})
+    path = obj.add(src, "EventSubscription", "П", {}, subscription=subscription("CatalogObject.Товары"))
+    outside = tmp_path / "out"
+    kind_dir = path.parent.parent if fmt == "edt" else path.parent
+    # настоящая подписка снаружи: без проверки операция нашла бы её и переписала
+    target = outside / path.relative_to(kind_dir)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(path.read_bytes())
+    before = _snapshot(tmp_path)
+    for name in ("../../../out/П", "..\\..\\..\\out\\П", str(outside / "П"), "..", "", "П/../П", "П.", "1П", "П:x"):
+        with pytest.raises(OpPreconditionError, match="недопустимо"):
+            obj.change_sources(src, name, add=["DocumentObject.Заказ"])
+    assert _snapshot(tmp_path) == before
+
+    import shutil
+    shutil.rmtree(kind_dir)
+    _link_dir(kind_dir, outside)
+    before = _snapshot(outside)
+    with pytest.raises(OpPreconditionError, match="за пределы дерева"):
+        obj.change_sources(src, "П", add=["DocumentObject.Заказ"])
+    assert _snapshot(outside) == before
