@@ -24,6 +24,14 @@ def test_turnovers_without_period_in_bsl_and_dcs():
     assert dcs(q.format("")) == [("query-turnovers-unbounded", 5)]
 
 
+def test_bsl_query_slashes_in_literal_do_not_hide_turnovers() -> None:
+    source = ('Процедура Тест()\n'
+              '    Запрос.Текст = "ВЫБРАТЬ ""a//b"" ИЗ '
+              'РегистрНакопления.Продажи.Обороты(, , Регистратор, ) КАК Т";\n'
+              'КонецПроцедуры\n')
+    assert [(f.code, f.line) for f in g.scan_text(source)] == [("query-turnovers-unbounded", 2)]
+
+
 def test_turnovers_with_any_bound_are_silent():
     for args in ("&amp;Начало, &amp;Конец, Регистратор, ", ", , Регистратор, Склад = &amp;Склад", ", , , ", "",
                  "{(&amp;Начало)}, {(&amp;Конец)}, Регистратор, ", ", , Авто, {(Склад).*}"):
@@ -89,6 +97,18 @@ def test_dcs_skips_commented_queries_and_preserves_active_line_numbers() -> None
     xml = ("<DataCompositionSchema>\n<!--\n<query>ВЫБРАТЬ 1 КАК Где</query>\n-->\n"
            "<dataSet><query>ВЫБРАТЬ 1 КАК Где</query></dataSet>\n</DataCompositionSchema>")
     assert [(f.code, f.line) for f in g.scan_dcs_text(xml)] == [("query-alias-keyword", 5)]
+
+
+def test_dcs_encoded_newline_keeps_physical_xml_line() -> None:
+    assert dcs("SELECT 1&#10;AS Where") == [("query-alias-keyword", 4)]
+    assert dcs("SELECT 1&#xA;\nAS Where") == [("query-alias-keyword", 5)]
+
+
+def test_dcs_query_ignores_close_tag_in_cdata() -> None:
+    xml = ('<DataCompositionSchema xmlns:d="urn:example:dcs">\n'
+           '<d:query><![CDATA[SELECT "</d:query>"\nAS Where]]></d:query>\n'
+           '</DataCompositionSchema>')
+    assert [(f.code, f.line) for f in g.scan_dcs_text(xml)] == [("query-alias-keyword", 3)]
 
 
 def test_template_xml_is_scanned_only_for_dcs(tmp_path):

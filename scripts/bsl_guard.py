@@ -57,6 +57,7 @@ import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,7 +116,7 @@ def _strip_comments_and_strings(text: str, comments: dict = None,
     до конца строки (вне строки). Многострочные строки-запросы (с `|`) гасятся
     целиком до закрывающей кавычки — для нас важно лишь убрать их содержимое.
     Если передан `comments`, в него кладётся текст комментария по номеру строки;
-    если `strings` — пары (строка начала, текст литерала без кавычек).
+    если `strings` — пары (строка начала, декодированный текст литерала).
     """
     out = []
     i, n = 0, len(text)
@@ -145,7 +146,7 @@ def _strip_comments_and_strings(text: str, comments: dict = None,
                     continue
                 in_string = False
                 if strings is not None:
-                    strings.append((string_line, text[string_start:i]))
+                    strings.append((string_line, text[string_start:i].replace('""', '"')))
                 out.append(" ")
             elif ch == "\n":
                 out.append(ch)
@@ -292,8 +293,8 @@ _AVRO_DATE_ARITH = re.compile(r"\bЧисло\s*\(\s*[\w.]+\.\w+\s*\)\s*\*\s*8640
 
 # Объявление метода в любом модуле (для индекса экспортных методов общих модулей).
 _METHOD_DECL = re.compile(
-    r"^[ \t]*(?:(?:Асинх|Async)[ \t]+)?(?:Процедура|Функция|Procedure|Function)[ \t]+(\w+)"
-    r"[ \t]*\(([^)]*)\)\s*(Экспорт|Export)?", re.IGNORECASE | re.MULTILINE)
+    r"^[ \t]*(?:(?:Асинх|Async)[ \t]+)?(?P<kind>Процедура|Функция|Procedure|Function)[ \t]+(?P<name>\w+)"
+    r"[ \t]*\((?P<args>[^)]*)\)\s*(?P<export>Экспорт|Export)?", re.IGNORECASE | re.MULTILINE)
 # Перехватчики расширения: методов модуля не добавляют, их имена не вызываются извне.
 _INTERCEPTOR = re.compile(
     r"&(?:Вместо|После|Перед|ИзменениеИКонтроль|Around|After|Before|ChangeAndValidate)\b",
@@ -303,12 +304,10 @@ _MODULE_CALL = re.compile(r"(?<![\w.&~])(\w+)\s*\.\s*(\w+)\s*\(")
 
 def _query_alias_findings(strings, filename):
     out = []
-    for start_line, s in strings:
+    for start_line, raw in strings:
+        s = _blank_query_noise(raw)
         if not _QUERY_TEXT.search(s):
             continue
-        # комментарии внутри текста запроса (и строки-комментарии BSL между `|`) — не код
-        s = re.sub(r"//[^\n]*", lambda c: " " * len(c.group()), s)
-        s = re.sub(r'""[^"]*""', lambda c: " " * len(c.group()), s)   # строковый литерал запроса
         for m in _QUERY_ALIAS.finditer(s):
             word = m.group(1)
             if word.lower() in _QUERY_RESERVED:
@@ -329,10 +328,17 @@ _VIRTUAL_TABLE = re.compile(
     r"SliceFirst|RecordsWithExtDimensions)\b", re.IGNORECASE)
 
 
-def _blank_query_noise(s):
+_QUERY_NOISE = re.compile(r'"(?:[^"]|"")*"|//(?P<comment>[^\r\n]*)')
+
+
+def _blank_span(value: str) -> str:
+    """Замещает текст пробелами, сохраняя исходные позиции и номера строк."""
+    return re.sub(r"[^\r\n]", " ", value)
+
+
+def _blank_query_noise(s: str) -> str:
     """Комментарии, символ продолжения `|` и литералы запроса — пробелами: позиции не сдвигаются."""
-    s = re.sub(r"//[^\n]*", lambda c: " " * len(c.group()), s)
-    s = re.sub(r'""[^"]*""|"[^"]*"', lambda c: re.sub(r"[^\n]", " ", c.group()), s)
+    s = _QUERY_NOISE.sub(lambda m: _blank_span(m[0]), s)
     return re.sub(r"(?m)^([ \t]*)\|", r"\1 ", s)
 
 
@@ -455,8 +461,8 @@ def _module_methods(text: str) -> dict:
             annotations.append(prev)
         if any(_INTERCEPTOR.search(a) for a in annotations):
             continue
-        name = m.group(1).lower()
-        methods[name] = methods.get(name, False) or bool(m.group(3))
+        name = m["name"].lower()
+        methods[name] = methods.get(name, False) or bool(m["export"])
     return methods
 
 
@@ -581,7 +587,7 @@ def _local_names(clean: str) -> set:
         names |= set(re.findall(r"\w+", decl))
     for m in _METHOD_DECL.finditer(clean):
         names |= {re.sub(r"^(?:Знач|Val)\s+", "", p.strip(), flags=re.IGNORECASE).split("=")[0].strip()
-                  for p in m.group(2).split(",")}
+                  for p in m["args"].split(",")}
     return {n.lower() for n in names if n}
 
 
@@ -737,7 +743,8 @@ def _platform_findings(lines, procs, filename):
                                    "даёт «Запрещено изменение параметра, отменяющего действие»", WARNING))
     me = _current_module(path)
     if me and (me.endswith("повтисп") or me.endswith("cached")):
-        exported = [m.group(1) for m in _METHOD_DECL.finditer("\n".join(lines)) if m.group(3)]
+        exported = [m["name"] for m in _METHOD_DECL.finditer("\n".join(lines))
+                    if m["export"] and m["kind"].lower() in {"функция", "function"}]
         for name, (a, b) in procs.items():
             for other in exported:
                 if other == name:
@@ -837,38 +844,78 @@ def scan_text(text: str, filename: str = "<text>") -> list:
     return sorted(findings + bad, key=lambda f: f.line)
 
 
-_DCS_QUERY = re.compile(r"<(?:\w+:)?query>(.*?)</(?:\w+:)?query>", re.DOTALL)
-_DCS_XML_MARKUP = re.compile(r"<!\[CDATA\[.*?\]\]>|(?P<comment><!--.*?-->)", re.DOTALL)
-_DCS_QUERY_NOISE = re.compile(r'"(?:[^"]|"")*"|//(?P<comment>[^\r\n]*)')
+_DCS_XML_SPECIAL = r"<!\[CDATA\[(?P<cdata>.*?)\]\]>|<!--.*?-->|<\?.*?\?>"
+_DCS_XML_MARKUP = re.compile(
+    _DCS_XML_SPECIAL + r"|<(?P<closing>/)?(?P<query>(?:[\w.-]+:)?query)\s*>", re.DOTALL)
+_DCS_XML_TEXT = re.compile(
+    _DCS_XML_SPECIAL + r"|(?P<entity>&(?:amp|lt|gt|apos|quot|#[0-9]+|#x[0-9a-fA-F]+);)", re.DOTALL)
 
 
-def _blank_dcs_span(value: str) -> str:
-    """Замещает текст пробелами, сохраняя исходные позиции и номера строк."""
-    return re.sub(r"[^\r\n]", " ", value)
+def _dcs_query_spans(text: str) -> Iterator[tuple[int, str]]:
+    """Выделяет запросы, не принимая текст CDATA или комментария за теги."""
+    opening = None
+    line, previous = 1, 0
+    for markup in _DCS_XML_MARKUP.finditer(text):
+        if not markup["query"]:
+            continue
+        if not markup["closing"]:
+            opening = markup
+            line += text.count("\n", previous, markup.end())
+            previous = markup.end()
+        elif opening is not None and markup["query"] == opening["query"]:
+            yield line, text[opening.end():markup.start()]
+            opening = None
+
+
+def _dcs_query_source(raw: str, start: int) -> tuple[str, list[int]]:
+    """Возвращает текст запроса и физическую XML-строку для каждой логической строки."""
+    source_lines = [start]
+    parts = []
+    physical = start
+    offset = 0
+
+    def append_physical(value: str) -> None:
+        nonlocal physical
+        parts.append(value)
+        end = physical + value.count("\n")
+        source_lines.extend(range(physical + 1, end + 1))
+        physical = end
+
+    for match in _DCS_XML_TEXT.finditer(raw):
+        append_physical(raw[offset:match.start()])
+        if match["entity"]:
+            value = html.unescape(match[0])
+            parts.append(value)
+            source_lines.extend([physical] * value.count("\n"))
+        elif match["cdata"] is not None:
+            append_physical(match["cdata"])
+        else:
+            append_physical(_blank_span(match[0]))
+        offset = match.end()
+    append_physical(raw[offset:])
+    return "".join(parts), source_lines
 
 
 def scan_dcs_text(text: str, filename: str = "<dcs>") -> list:
     """Запросы наборов данных схемы СКД."""
-    text = _DCS_XML_MARKUP.sub(lambda m: _blank_dcs_span(m[0]) if m["comment"] else m[0], text)
-    queries = [(text.count("\n", 0, m.start(1)) + 1, html.unescape(m.group(1)))
-               for m in _DCS_QUERY.finditer(text)]
     findings = []
-    for start, q in queries:
+    for start, raw in _dcs_query_spans(text):
+        q, source_lines = _dcs_query_source(raw, start)
         comments: dict[int, str] = {}
 
         def blank_query_match(match: re.Match[str]) -> str:
             if match["comment"] is not None:
                 comments[q.count("\n", 0, match.start()) + 1] = match["comment"]
-            return _blank_dcs_span(match[0])
+            return _blank_span(match[0])
 
-        code = _DCS_QUERY_NOISE.sub(blank_query_match, q)
-        scope = [(start, code)]
+        code = _QUERY_NOISE.sub(blank_query_match, q)
+        scope = [(1, code)]
         query_findings = _query_alias_findings(scope, filename) + _query_table_findings(scope, filename, joins=True)
         ignores, bad = _ignores(comments, code.split("\n"), filename)
-        findings.extend(f for f in query_findings if f.code not in ignores.get(f.line - start + 1, ()))
-        for f in bad:
-            f.line += start - 1
-        findings += bad
+        active = [f for f in query_findings if f.code not in ignores.get(f.line, ())]
+        for f in active + bad:
+            f.line = source_lines[f.line - 1]
+            findings.append(f)
     return sorted(findings, key=lambda f: f.line)
 
 

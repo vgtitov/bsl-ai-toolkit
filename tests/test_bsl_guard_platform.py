@@ -63,6 +63,12 @@ def test_reuse_module_internal_call(tmp_path):
     assert "reuse-internal-call" not in _codes(text, plain)
 
 
+def test_reuse_module_exported_procedure_has_no_cached_value() -> None:
+    text = ("Procedure LogIt() Export\nEndProcedure\n"
+            "Procedure Run()\n    LogIt();\nEndProcedure\n")
+    assert "reuse-internal-call" not in _codes(text, "ExampleCached/Ext/Module.bsl")
+
+
 def test_wait_jobs_outside_loop():
     bad = ('Процедура П(Задания)\n    ФоновыеЗадания.ОжидатьЗавершенияВыполнения(Задания);\n'
            'КонецПроцедуры\n')
