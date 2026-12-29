@@ -191,8 +191,10 @@ def _edit_configurator(path, member, type_refs, length, precision, scale) -> Non
 
     tag_v8 = lambda t: cfg.q("v8", t)
     if len(type_refs) == 1 and length is not None:
+        # AllowedLength обязателен: без него платформа читает строку как фиксированной длины (Fixed),
+        # а такую длиннее 100 символов ещё и запрещает. IDE для новой строки пишет Variable.
         _build_qualifier(last, _mk(cfg.q("v8", "StringQualifiers")),
-                         [("Length", str(length))], nl, lead_p, unit, tag_v8)
+                         [("Length", str(length)), ("AllowedLength", "Variable")], nl, lead_p, unit, tag_v8)
     elif len(type_refs) == 1 and (precision is not None or scale is not None):
         ch = _merge_number(old_num, ("Digits", "FractionDigits", "AllowedSign"),
                            {"Digits": None if precision is None else str(precision),

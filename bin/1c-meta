@@ -74,7 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Attribute|Dimension|Resource|EnumValue|TabularSection|"
                          "Command|AddressingAttribute")
     ca.add_argument("--name", required=True)
-    ca.add_argument("--synonym", required=True)
+    ca.add_argument("--synonym", required=True, action="append",
+                    help="текст (на основной язык образца) или ЯЗЫК=ТЕКСТ, можно несколько; "
+                         "других языков образца у нового элемента не будет")
     ca.add_argument("--type", dest="type_ref",
                     help="обязателен для типизированных видов")
     ca.add_argument("--parent",
@@ -104,6 +106,44 @@ def build_parser() -> argparse.ArgumentParser:
     oa.add_argument("--periodicity", help="регистр сведений: Nonperiodical|Second|Day|Month|Quarter|Year|RecorderPosition")
     oa.add_argument("--write-mode", help="регистр сведений: Independent|RecorderSubordinate")
     oa.add_argument("--register-type", help="регистр накопления: Balance|Turnovers")
+    oa.add_argument("--name-prefix", help="расширение: префикс имени по договорённости команды вместо NamePrefix манифеста")
+    oa.add_argument("--source", action="append", default=[],
+                    help="подписка: источник Тип.Имя (DocumentObject.Заказ, СправочникОбъект.Товары), можно несколько")
+    oa.add_argument("--event", help="подписка: событие (BeforeWrite|ПередЗаписью, OnWrite, Posting, …)")
+    oa.add_argument("--handler", help="подписка: ОбщийМодуль.Процедура (экспортная, модуль — в проекте)")
+    oa.add_argument("--method", help="регламентное задание: ОбщийМодуль.Процедура (экспортная)")
+    oa.add_argument("--description", help="регламентное задание: наименование (Description)")
+    oa.add_argument("--key", help="регламентное задание: ключ")
+    oa.add_argument("--use", choices=["true", "false"], help="регламентное задание: использование (в IDE новое — true)")
+    oa.add_argument("--predefined", choices=["true", "false"], help="регламентное задание: предопределённое")
+    oa.add_argument("--restart-count", type=int, help="регламентное задание: повторов при аварии (в IDE — 3)")
+    oa.add_argument("--restart-interval", type=int, help="регламентное задание: интервал повтора, с (в IDE — 10)")
+    oa.add_argument("--repeat-seconds", type=int, help="регламентное задание: расписание — ежедневно каждые N секунд")
+    oa.add_argument("--root-url", help="HTTP-сервис: корневой URL (без '/')")
+    oa.add_argument("--reuse-sessions", choices=["DontUse", "Use", "AutoUse"],
+                    help="HTTP-сервис: повторное использование сеансов (в IDE — AutoUse)")
+    oa.add_argument("--session-max-age", type=int, help="HTTP-сервис: время жизни сеанса, с (в IDE — 20)")
+    ht = sub.add_parser("http", help="HTTP-сервис: шаблоны URL и методы")
+    htsub = ht.add_subparsers(dest="htcmd", required=True)
+    hta = htsub.add_parser("add-template", help="шаблон URL сервиса")
+    hta.add_argument("--src", required=True, help="src EDT | каталог выгрузки")
+    hta.add_argument("--service", required=True)
+    hta.add_argument("--name", required=True)
+    hta.add_argument("--template", required=True, help="путь от корня сервиса: /orders/{Номер}")
+    hta.add_argument("--synonym", action="append", default=[], help="ЯЗЫК=ТЕКСТ, можно несколько")
+    htm = htsub.add_parser("add-method", help="метод шаблона URL")
+    htm.add_argument("--src", required=True)
+    htm.add_argument("--service", required=True)
+    htm.add_argument("--template", required=True, help="имя шаблона URL")
+    htm.add_argument("--name", required=True)
+    htm.add_argument("--http", default="GET", help="GET|POST|PUT|DELETE|PATCH|… (по умолчанию GET)")
+    htm.add_argument("--handler", help="функция модуля сервиса (по умолчанию <Шаблон><Метод>)")
+    htm.add_argument("--synonym", action="append", default=[], help="ЯЗЫК=ТЕКСТ, можно несколько")
+    osrc = obsub.add_parser("sources", help="подписка на событие: добавить/убрать источники")
+    osrc.add_argument("--src", required=True)
+    osrc.add_argument("--name", required=True, help="имя подписки")
+    osrc.add_argument("--add", action="append", default=[], help="Тип.Имя, можно несколько")
+    osrc.add_argument("--remove", action="append", default=[], help="Тип.Имя, можно несколько")
     oad = obsub.add_parser("adopt", help="заимствовать объект основной конфигурации в расширение")
     oad.add_argument("--src", required=True, help="каталог исходников расширения")
     oad.add_argument("--base", required=True, help="каталог исходников основной конфигурации (тот же формат)")
@@ -296,7 +336,17 @@ def main() -> None:
             add_attribute(Path(ns.file), ns.name, ns.type_ref, ns.synonym)
         elif ns.cmd == "child":
             from onec_metadata.ops.add_child import add_child
-            add_child(Path(ns.file), ns.kind, ns.name, ns.synonym,
+            import re as _re
+            if len(ns.synonym) == 1 and not _re.match(r"^[a-z]{2,3}=", ns.synonym[0]):
+                syn = ns.synonym[0]
+            else:
+                syn = {}
+                for kv in ns.synonym:
+                    m = _re.match(r"^([a-z]{2,3})=(.*)$", kv, _re.S)
+                    if not m or m.group(1) in syn:
+                        raise OpPreconditionError(f"--synonym '{kv}': ожидается ЯЗЫК=ТЕКСТ, язык один раз")
+                    syn[m.group(1)] = m.group(2)
+            add_child(Path(ns.file), ns.kind, ns.name, syn,
                       ns.type_ref, ns.parent,
                       Path(ns.donor) if ns.donor else None)
         elif ns.cmd == "subsystem":
@@ -317,15 +367,53 @@ def main() -> None:
                     if not sep or not lang or lang in syn:
                         raise OpPreconditionError(f"--synonym '{kv}': ожидается ЯЗЫК=ТЕКСТ, язык один раз")
                     syn[lang] = text
-                path = obj.add(Path(ns.src), ns.kind, ns.name, syn, context=ns.context, privileged=ns.privileged,
+                from onec_metadata.ops import service_kinds as sk
+                kind = obj.resolve_kind(ns.kind)
+                b = {"true": True, "false": False, None: None}
+                sub_ = (sk.Subscription(ns.source, ns.event or "", ns.handler or "")
+                        if kind == "EventSubscription" or ns.source or ns.event or ns.handler else None)
+                job_opts = (ns.method, ns.description, ns.key, ns.use, ns.predefined, ns.restart_count,
+                            ns.restart_interval, ns.repeat_seconds)
+                job = (sk.Job(ns.method or "", ns.description, ns.key, b[ns.use], b[ns.predefined],
+                              ns.restart_count, ns.restart_interval, ns.repeat_seconds)
+                       if kind == "ScheduledJob" or any(x is not None for x in job_opts) else None)
+                from onec_metadata.ops import http_service as hs
+                http = (hs.HttpService(ns.root_url or "", ns.reuse_sessions, ns.session_max_age)
+                        if kind == "HTTPService" or ns.root_url or ns.reuse_sessions or ns.session_max_age is not None
+                        else None)
+                path = obj.add(Path(ns.src), kind, ns.name, syn, context=ns.context, privileged=ns.privileged,
                                periodicity=ns.periodicity, write_mode=ns.write_mode,
-                               register_type=ns.register_type)
+                               register_type=ns.register_type, subscription=sub_, job=job, http=http,
+                               name_prefix=ns.name_prefix)
                 print(f"создан: {path}")
+                if kind == "ScheduledJob" and b[ns.predefined]:
+                    print("[i] новое предопределённое задание после выката может не стартовать по расписанию, "
+                          "пока его не пересохранят в базе — проверь его запуск после обновления")
             elif ns.obcmd == "adopt":
                 print(f"заимствован: {obj.adopt(Path(ns.src), Path(ns.base), ns.ref)}")
+            elif ns.obcmd == "sources":
+                print("источники: " + ", ".join(obj.change_sources(Path(ns.src), ns.name, ns.add, ns.remove)))
             else:
                 for x in obj.delete(Path(ns.src), ns.ref):
                     print(f"удалён: {x}")
+            print("проверь в IDE: EDT — get_project_errors; Конфигуратор — загрузка в тестовую базу")
+        elif ns.cmd == "http":
+            from onec_metadata.ops import http_service as hs
+            from onec_metadata.ops import object as obj
+            syn = {}
+            for kv in ns.synonym:
+                lang, sep, text = kv.partition("=")
+                if not sep or not lang or lang in syn:
+                    raise OpPreconditionError(f"--synonym '{kv}': ожидается ЯЗЫК=ТЕКСТ, язык один раз")
+                syn[lang] = text
+            p = obj.open_project(Path(ns.src))
+            if ns.htcmd == "add-template":
+                hs.add_template(p.root, p.fmt, ns.service, ns.name, ns.template, syn)
+                print(f"шаблон {ns.name} добавлен в {ns.service}")
+            else:
+                h = hs.add_method(p.root, p.fmt, ns.service, ns.template, ns.name, ns.http, ns.handler, syn)
+                print(f"метод {ns.template}.{ns.name} добавлен, обработчик {h}; право: role grant "
+                      f"--ref HTTPService.{ns.service}.URLTemplate.{ns.template}.Method.{ns.name} --right Use")
             print("проверь в IDE: EDT — get_project_errors; Конфигуратор — загрузка в тестовую базу")
         elif ns.cmd == "set-property":
             from onec_metadata.ops.set_property import set_property
