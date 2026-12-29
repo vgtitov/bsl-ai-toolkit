@@ -188,3 +188,47 @@ def test_base_is_required(monkeypatch):
     m = _load(monkeypatch)
     with pytest.raises(SystemExit):
         m.main(["check"])
+
+
+# DISCIPLINE_ALLOW_TEST_EDIT: новая подкоманда epf (внешние обработки БСП)
+def test_epf_fetch_saves_file(monkeypatch, tmp_path):
+    m = _load(monkeypatch)
+    import onec_metadata.apply.bsp as bsp
+    seen = {}
+
+    def fake_fetch(r, ib, user, pwd, *, object_name, epf, workdir, timeout):
+        seen.update(ib=ib, user=user, name=object_name, epf=epf)
+        return b"EPF"
+
+    monkeypatch.setattr(bsp, "fetch_external", fake_fetch)
+    monkeypatch.setenv("ONEC_IB_USER_ERP_TEST", "robot")
+    monkeypatch.setenv("ONEC_IB_PASS_ERP_TEST", "x")
+    out = tmp_path / "got.epf"
+    m.main(["epf", "fetch", "--base", str(tmp_path), "--contour", "ERP_TEST", "--object", "Обр",
+            "--out", str(out), "--workdir", str(tmp_path / "wd")])
+    assert out.read_bytes() == b"EPF"
+    assert seen["user"] == "robot" and seen["name"] == "Обр" and seen["epf"].endswith("СмоукРаннер.epf")
+
+
+def test_epf_update_passes_file_and_backup(monkeypatch, tmp_path):
+    m = _load(monkeypatch)
+    import onec_metadata.apply.bsp as bsp
+    seen = {}
+
+    def fake_update(r, ib, user, pwd, **kw):
+        seen.update(kw)
+        return bsp.UpdateResult(True, kw["backup"], "abc", "Обновлено")
+
+    monkeypatch.setattr(bsp, "update_external", fake_update)
+    new = tmp_path / "Новая.erf"
+    new.write_bytes(b"NEW")
+    m.main(["epf", "update", "--base", str(tmp_path), "--epf", str(new), "--object", "Отчёт",
+            "--backup-dir", str(tmp_path / "bk"), "--workdir", str(tmp_path / "wd")])
+    assert seen["data"] == b"NEW" and seen["object_name"] == "Отчёт" and seen["is_report"] is True
+    assert seen["file_name"] == "Новая.erf" and seen["backup"].parent == tmp_path / "bk"
+
+
+def test_epf_base_required_for_database_actions(monkeypatch):
+    m = _load(monkeypatch)
+    with pytest.raises(SystemExit, match="нужен --base"):
+        m.main(["epf", "list"])
