@@ -16,9 +16,23 @@
      расширения). Модуль не найден или есть только заимствованным — молчит;
    - query-alias-keyword — псевдоним-ключевое слово в запросе (`КАК Где`, `КАК И`);
    - form-items-by-index — `Элементы[0]` / `Элементы[Сч]` при `Для Сч = …`;
+   - this-object-in-app-module — `ЭтотОбъект` в ManagedApplicationModule.bsl;
    предупреждения (warning, exit 0):
    - dash-in-comment — «—»/«–» в комментарии (BSL LS InvalidCharacterInFile);
-   - avro-date-arithmetic — `Число(Сообщение.Поле) * 86400` (AVRO date строкой).
+   - avro-date-arithmetic — `Число(Сообщение.Поле) * 86400` (AVRO date строкой);
+   - reuse-internal-call — вызов экспортной функции модуля ПовтИсп/Cached изнутри него
+     (кэш не срабатывает);
+   - cancel-in-after — `Отказ = …` в перехватчике &После, `Отказ = Ложь` в &Перед;
+   - wait-jobs-returns-early — `ФоновыеЗадания.ОжидатьЗавершенияВыполнения` вне цикла;
+   - tristate-as-boolean — `Не Элементы.X.АвтоОтметкаНезаполненного` (значение «Авто»);
+   - mail-ignores-copy-lock — отправка почты БСП без проверки блокировки внешних ресурсов;
+   - query-turnovers-unbounded — `Обороты(, , Регистратор, )`: ни периода, ни отбора в вызове.
+     Объявление параметров СКД само по себе не подтверждает, что запрос их применяет.
+3. Запросы схем СКД (Template.dcs, Template.xml): BSL LS их не читает. Кроме
+   query-turnovers-unbounded — то, что в модулях ловит BSL LS (JoinWithSubQuery,
+   JoinWithVirtualTable), предупреждения:
+   - query-join-subquery — соединение с вложенным запросом;
+   - query-join-virtual-table — соединение с виртуальной таблицей.
 
 Чистый stdlib, кроссплатформенно. Комментарии и строковые литералы вырезаются,
 поэтому ключевые слова внутри строк/запросов не дают ложных срабатываний.
@@ -34,6 +48,8 @@
   python scripts/bsl_guard.py --quiet <path>       # только exit-код
 Точка входа для pre-commit — scripts/git-hooks/pre-commit (только staged *.bsl).
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -42,8 +58,11 @@ import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from bisect import bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers import expat
 
 # --- Windows-консоль по умолчанию cp1251; печать кириллицы её роняет ------------
 for _s in (sys.stdout, sys.stderr):
@@ -100,7 +119,7 @@ def _strip_comments_and_strings(text: str, comments: dict = None,
     до конца строки (вне строки). Многострочные строки-запросы (с `|`) гасятся
     целиком до закрывающей кавычки — для нас важно лишь убрать их содержимое.
     Если передан `comments`, в него кладётся текст комментария по номеру строки;
-    если `strings` — пары (строка начала, текст литерала без кавычек).
+    если `strings` — пары (строка начала, декодированный текст литерала).
     """
     out = []
     i, n = 0, len(text)
@@ -130,7 +149,7 @@ def _strip_comments_and_strings(text: str, comments: dict = None,
                     continue
                 in_string = False
                 if strings is not None:
-                    strings.append((string_line, text[string_start:i]))
+                    strings.append((string_line, text[string_start:i].replace('""', '"')))
                 out.append(" ")
             elif ch == "\n":
                 out.append(ch)
@@ -160,7 +179,10 @@ def _strip_comments_and_strings(text: str, comments: dict = None,
 
 _DB_CALL_CODE = "db-call-in-loop"
 _TRAP_CODES = {"dash-in-comment", "query-alias-keyword", "form-items-by-index",
-               "unknown-module-method", "avro-date-arithmetic"}
+               "unknown-module-method", "avro-date-arithmetic", "this-object-in-app-module",
+               "cancel-in-after", "tristate-as-boolean", "reuse-internal-call",
+               "wait-jobs-returns-early", "mail-ignores-copy-lock", "query-turnovers-unbounded",
+               "query-join-subquery", "query-join-virtual-table"}
 _KNOWN_CODES = {code for code, _, _ in _PATTERNS} | {_DB_CALL_CODE} | _TRAP_CODES
 _IGNORE_RX = re.compile(r"^\s*bsl-guard:\s*ignore\b(.*)$", re.IGNORECASE)
 _REASON_SEP = re.compile(r"\s+[-–—]\s+")
@@ -274,8 +296,8 @@ _AVRO_DATE_ARITH = re.compile(r"\bЧисло\s*\(\s*[\w.]+\.\w+\s*\)\s*\*\s*8640
 
 # Объявление метода в любом модуле (для индекса экспортных методов общих модулей).
 _METHOD_DECL = re.compile(
-    r"^[ \t]*(?:(?:Асинх|Async)[ \t]+)?(?:Процедура|Функция|Procedure|Function)[ \t]+(\w+)"
-    r"[ \t]*\(([^)]*)\)\s*(Экспорт|Export)?", re.IGNORECASE | re.MULTILINE)
+    r"^[ \t]*(?:(?:Асинх|Async)[ \t]+)?(?P<kind>Процедура|Функция|Procedure|Function)[ \t]+(?P<name>\w+)"
+    r"[ \t]*\((?P<args>[^)]*)\)\s*(?P<export>Экспорт|Export)?", re.IGNORECASE | re.MULTILINE)
 # Перехватчики расширения: методов модуля не добавляют, их имена не вызываются извне.
 _INTERCEPTOR = re.compile(
     r"&(?:Вместо|После|Перед|ИзменениеИКонтроль|Around|After|Before|ChangeAndValidate)\b",
@@ -283,21 +305,110 @@ _INTERCEPTOR = re.compile(
 _MODULE_CALL = re.compile(r"(?<![\w.&~])(\w+)\s*\.\s*(\w+)\s*\(")
 
 
-def _query_alias_findings(strings, filename):
+def _query_line(start: int, text: str, pos: int, _code: str) -> int:
+    return start + text.count("\n", 0, pos)
+
+
+def _query_alias_findings(strings, filename, line_for: Callable[[int, str, int, str], int | None] = _query_line):
     out = []
-    for start_line, s in strings:
+    for start_line, raw in strings:
+        s = _blank_query_noise(raw)
         if not _QUERY_TEXT.search(s):
             continue
-        # комментарии внутри текста запроса (и строки-комментарии BSL между `|`) — не код
-        s = re.sub(r"//[^\n]*", lambda c: " " * len(c.group()), s)
-        s = re.sub(r'""[^"]*""', lambda c: " " * len(c.group()), s)   # строковый литерал запроса
         for m in _QUERY_ALIAS.finditer(s):
             word = m.group(1)
             if word.lower() in _QUERY_RESERVED:
+                line = line_for(start_line, s, m.start(), "query-alias-keyword")
+                if line is None:
+                    continue
                 out.append(Finding(
-                    filename, start_line + s.count("\n", 0, m.start()), "query-alias-keyword",
+                    filename, line, "query-alias-keyword",
                     f"псевдоним «{word}» в запросе — ключевое слово языка запросов, платформа "
                     "упадёт «Ожидается имя»; дай смысловой псевдоним"))
+    return out
+
+
+_TURNOVERS = re.compile(
+    r"\.(?:Обороты(?:ДтКт)?|ОстаткиИОбороты|(?:DrCr)?Turnovers|BalanceAndTurnovers)\s*\(", re.IGNORECASE)
+_JOIN = re.compile(r"\b(?:СОЕДИНЕНИЕ|JOIN)\b", re.IGNORECASE)
+_SUBQUERY = re.compile(r"\(\s*(?:ВЫБРАТЬ|SELECT)\b", re.IGNORECASE)
+_VIRTUAL_TABLE = re.compile(
+    r"\s*(?:Регистр|\w*Register)\w*\.\w+\.(?:Остатки|Обороты|ОборотыДтКт|ОстаткиИОбороты|СрезПоследних|"
+    r"СрезПервых|ДвиженияССубконто|Balance|Turnovers|DrCrTurnovers|BalanceAndTurnovers|SliceLast|"
+    r"SliceFirst|RecordsWithExtDimensions)\b", re.IGNORECASE)
+
+
+_QUERY_NOISE = re.compile(r'"(?:[^"]|"")*"|//(?P<comment>[^\r\n]*)')
+
+
+def _blank_span(value: str) -> str:
+    """Замещает текст пробелами, сохраняя исходные позиции и номера строк."""
+    return re.sub(r"[^\r\n]", " ", value)
+
+
+def _blank_query_noise(s: str) -> str:
+    """Комментарии, символ продолжения `|` и литералы запроса — пробелами: позиции не сдвигаются."""
+    s = _QUERY_NOISE.sub(lambda m: _blank_span(m[0]), s)
+    return re.sub(r"(?m)^([ \t]*)\|", r"\1 ", s)
+
+
+def _call_args(s, start):
+    """Аргументы вызова, скобка которого открыта перед start; (аргументы, позиция за скобкой)."""
+    args, depth, begin = [], 1, start
+    for i in range(start, len(s)):
+        ch = s[i]
+        if ch in "({":
+            depth += 1
+        elif ch in ")}":
+            depth -= 1
+            if not depth:
+                return args + [s[begin:i].strip()], i + 1
+        elif ch == "," and depth == 1:
+            args.append(s[begin:i].strip())
+            begin = i + 1
+    return [], len(s)
+
+
+def _query_table_findings(strings, filename, joins=False,
+                          line_for: Callable[[int, str, int, str], int | None] = _query_line):
+    out = []
+
+    def add(start_line, s, pos, code, message):
+        line = line_for(start_line, s, pos, code)
+        if line is not None:
+            out.append(Finding(filename, line, code, message, WARNING))
+
+    for start_line, raw in strings:
+        if not _QUERY_TEXT.search(raw):
+            continue
+        s = _blank_query_noise(raw)
+        for m in _TURNOVERS.finditer(s):
+            args, _ = _call_args(s, m.end())
+            if len(args) >= 3 and args[2] and not (args[0] or args[1] or any(args[3:])):
+                add(start_line, s, m.start(), "query-turnovers-unbounded",
+                    f"обороты с периодичностью «{args[2]}» без периода и отбора: запрос читает все движения "
+                    "регистра за всю историю и растёт вместе с ним — задай начало и конец периода и "
+                    "условие по измерениям в параметрах виртуальной таблицы")
+        if not joins:
+            continue
+        flagged = set()
+        for m in _JOIN.finditer(s):
+            sub = _SUBQUERY.match(s, m.end() + len(s[m.end():]) - len(s[m.end():].lstrip()))
+            if sub:
+                flagged.add(sub.start())
+            elif _VIRTUAL_TABLE.match(s, m.end()):
+                add(start_line, s, m.start(), "query-join-virtual-table",
+                    "соединение с виртуальной таблицей: СУБД часто ошибается с планом — выбери её с "
+                    "параметрами во временную таблицу (ПОМЕСТИТЬ, ИНДЕКСИРОВАТЬ ПО) и соединяй с ней")
+        for m in _SUBQUERY.finditer(s):   # ИЗ (ВЫБРАТЬ …) КАК Т ЛЕВОЕ СОЕДИНЕНИЕ …
+            _, end = _call_args(s, m.start() + 1)
+            if re.match(r"\s*(?:(?:КАК|AS)\s+)?\w+\s+(?:(?:ЛЕВОЕ|ПРАВОЕ|ПОЛНОЕ|ВНУТРЕННЕЕ|ВНЕШНЕЕ|LEFT|RIGHT|"
+                        r"FULL|INNER|OUTER)\s+)*(?:СОЕДИНЕНИЕ|JOIN)\b", s[end:end + 300], re.IGNORECASE):
+                flagged.add(m.start())
+        for pos in sorted(flagged):
+            add(start_line, s, pos, "query-join-subquery",
+                "соединение с вложенным запросом: стандарт 1С это запрещает, план запроса непредсказуем — "
+                "вынеси вложенный запрос (и ОБЪЕДИНИТЬ в нём) во временную таблицу с индексом по полям соединения")
     return out
 
 
@@ -363,8 +474,8 @@ def _module_methods(text: str) -> dict:
             annotations.append(prev)
         if any(_INTERCEPTOR.search(a) for a in annotations):
             continue
-        name = m.group(1).lower()
-        methods[name] = methods.get(name, False) or bool(m.group(3))
+        name = m["name"].lower()
+        methods[name] = methods.get(name, False) or bool(m["export"])
     return methods
 
 
@@ -508,7 +619,7 @@ def _local_names(clean: str) -> set:
         names |= set(re.findall(r"\w+", decl))
     for m in _METHOD_DECL.finditer(clean):
         names |= {re.sub(r"^(?:Знач|Val)\s+", "", p.strip(), flags=re.IGNORECASE).split("=")[0].strip()
-                  for p in m.group(2).split(",")}
+                  for p in m["args"].split(",")}
     return {n.lower() for n in names if n}
 
 
@@ -606,12 +717,110 @@ def _module_method_findings(lines, filename):
     return out
 
 
+# --- поведение платформы, которое компиляция и BSL LS не показывают ----------------
+
+_THIS_OBJECT = re.compile(r"(?<![\w.])(?:ЭтотОбъект|ThisObject)\b", re.IGNORECASE)
+_ANNOT_AFTER = re.compile(r"^\s*&(?:После|After)\s*\(", re.IGNORECASE)
+_ANNOT_BEFORE = re.compile(r"^\s*&(?:Перед|Before)\s*\(", re.IGNORECASE)
+_CANCEL_PARAM = re.compile(r"\((?:[^)]*[,\s])?(?:Отказ|Cancel)\s*[,)=]", re.IGNORECASE)
+_CANCEL_SET = re.compile(r"^\s*(?:Отказ|Cancel)\s*=\s*([\wА-Яа-яЁё]+)", re.IGNORECASE)
+_WAIT_JOBS = re.compile(r"(?<![\w.])(?:ФоновыеЗадания|BackgroundJobs)\s*\.\s*"
+                        r"(?:ОжидатьЗавершенияВыполнения|WaitForExecutionCompletion)\s*\(", re.IGNORECASE)
+# Трёхзначные свойства элементов формы (Истина / Ложь / Неопределено = «Авто»): как булево падают.
+_TRISTATE = re.compile(
+    r"(?<![\w.])(?:Не|Not|Если|If|ИначеЕсли|ElsIf|И|And|Или|Or)\s+(?:\w+\s*\.\s*)*"
+    r"(АвтоОтметкаНезаполненного|AutoMarkIncomplete)\b(?!\s*(?:=|<>|\.))", re.IGNORECASE)
+_JOB_STATE = re.compile(r"\.\s*(?:Состояние|State)\b", re.IGNORECASE)
+_MAIL_SEND = re.compile(r"(?<![\w.])РаботаСПочтовымиСообщениями\s*\.\s*ОтправитьПисьм[оа]\s*\(",
+                        re.IGNORECASE)
+
+
+def _loop_depths(lines):
+    """Глубина циклов в начале каждой строки (1-based индекс → глубина)."""
+    depths, depth = {}, 0
+    for lineno, line in enumerate(lines, start=1):
+        depths[lineno] = depth
+        depth = max(0, depth + len(_LOOP_OPEN.findall(line)) - len(_LOOP_CLOSE.findall(line)))
+    return depths
+
+
+def _platform_findings(lines, procs, filename):
+    out = []
+    path = Path(filename)
+    if path.name.lower() == "managedapplicationmodule.bsl":
+        out += [Finding(filename, ln, "this-object-in-app-module",
+                        "ЭтотОбъект в модуле управляемого приложения не определён: модуль не "
+                        "скомпилируется, у расширения молча не применится ВЕСЬ модуль приложения "
+                        "(EDT и BSL LS этого не показывают). Обработчик оповещения — в клиентский "
+                        "общий модуль: Новый ОписаниеОповещения(\"Проц\", <ОбщийМодуль>)")
+                for ln, line in enumerate(lines, start=1) if _THIS_OBJECT.search(line)]
+    for name, (a, b) in procs.items():
+        annot = lines[a - 2] if a >= 2 else ""
+        after, before = _ANNOT_AFTER.match(annot), _ANNOT_BEFORE.match(annot)
+        if not (after or before) or not _CANCEL_PARAM.search(lines[a - 1]):
+            continue
+        for ln in range(a + 1, b):
+            m = _CANCEL_SET.match(lines[ln - 1])
+            if not m:
+                continue
+            if after:
+                out.append(Finding(filename, ln, "cancel-in-after",
+                                   "Отказ в перехватчике &После менять нельзя ни в какую сторону: "
+                                   "«Запрещено изменение параметра, отменяющего действие» без имени "
+                                   "процедуры (проверено на обработчике формы с типом вызова «После») — "
+                                   "перенеси проверку в &Перед", WARNING))
+            elif m.group(1).lower() in ("ложь", "false"):
+                out.append(Finding(filename, ln, "cancel-in-after",
+                                   "в перехватчике &Перед Отказ можно только взвести: Отказ = Ложь "
+                                   "даёт «Запрещено изменение параметра, отменяющего действие»", WARNING))
+    me = _current_module(path)
+    if me and (me.endswith("повтисп") or me.endswith("cached")):
+        exported = [m["name"] for m in _METHOD_DECL.finditer("\n".join(lines))
+                    if m["export"] and m["kind"].lower() in {"функция", "function"}]
+        for name, (a, b) in procs.items():
+            for other in exported:
+                if other == name:
+                    continue
+                rx = re.compile(r"(?<![\w.])" + re.escape(other) + r"\s*\(", re.IGNORECASE)
+                for ln in range(a + 1, b):
+                    if rx.search(lines[ln - 1]):
+                        out.append(Finding(
+                            filename, ln, "reuse-internal-call",
+                            f"{other}() вызвана изнутри модуля с повторным использованием — кэш "
+                            "платформы срабатывает только на вызов извне модуля, здесь функция "
+                            "исполнится заново. Кэшируемое значение получай вызовом из другого модуля",
+                            WARNING))
+    depths = _loop_depths(lines)
+    out += [Finding(filename, ln, "wait-jobs-returns-early",
+                    "ФоновыеЗадания.ОжидатьЗавершенияВыполнения(Массив) возвращает управление при "
+                    "смене состояния ЛЮБОГО задания и не бросает исключений по аварийным — ждать "
+                    "всех циклом до отсутствия СостояниеФоновогоЗадания.Активно", WARNING)
+            for ln, line in enumerate(lines, start=1)
+            if _WAIT_JOBS.search(line) and depths[ln] == 0
+            and not _JOB_STATE.search("\n".join(lines[ln:ln + 6]))]  # результат разбирают по состоянию — как в БСП
+    out += [Finding(filename, ln, "tristate-as-boolean",
+                    f"{m.group(1)} трёхзначное (Истина/Ложь/Неопределено = «Авто»): как булево "
+                    "падает «Преобразование значения к типу Булево» на значении «Авто» — сравнивай "
+                    "явно: = Истина / <> Истина", WARNING)
+            for ln, line in enumerate(lines, start=1) for m in _TRISTATE.finditer(line)]
+    text = "\n".join(lines)
+    if "блокировкаработысвнешнимиресурсами" not in text.lower():
+        out += [Finding(filename, ln, "mail-ignores-copy-lock",
+                        "почта БСП не проверяет блокировку работы с внешними ресурсами: на копии "
+                        "базы письмо уйдёт по-настоящему — перед отправкой проверь "
+                        "БлокировкаРаботыСВнешнимиРесурсами.РаботаСВнешнимиРесурсамиЗаблокирована()",
+                        WARNING)
+                for ln, line in enumerate(lines, start=1) if _MAIL_SEND.search(line)]
+    return out
+
+
 def _trap_findings(lines, procs, comments, strings, filename):
     out = [Finding(filename, ln, "dash-in-comment",
                    "тире «—»/«–» в комментарии: BSL LS даст InvalidCharacterInFile — замени на «-»",
                    WARNING)
            for ln, c in comments.items() if _DASH.search(c)]
     out += _query_alias_findings(strings, filename)
+    out += _query_table_findings(strings, filename)
     out += _form_items_findings(lines, procs, filename)
     out += _module_method_findings(lines, filename)
     out += [Finding(filename, ln, "avro-date-arithmetic",
@@ -619,6 +828,7 @@ def _trap_findings(lines, procs, comments, strings, filename):
                     "с 1.9 отдаёт AVRO date строкой «ГГГГ-ММ-ДД», и код падает после обновления "
                     "компоненты — разбирай значение по типу", WARNING)
             for ln, line in enumerate(lines, start=1) if _AVRO_DATE_ARITH.search(line)]
+    out += _platform_findings(lines, procs, filename)
     return out
 
 
@@ -666,6 +876,107 @@ def scan_text(text: str, filename: str = "<text>") -> list:
     return sorted(findings + bad, key=lambda f: f.line)
 
 
+def _dcs_query_sources(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """Извлекает запросы и сопоставляет смещения в них с физическими строками XML."""
+    parser = expat.ParserCreate(namespace_separator="}")
+    queries: list[tuple[str, list[int], list[int]]] = []
+    depth = query_depth = size = 0
+    after_cr = False
+    parts: list[str] = []
+    offsets: list[int] = []
+    lines: list[int] = []
+
+    def start(name: str, _attrs: dict[str, str]) -> None:
+        nonlocal depth, query_depth, size, after_cr, parts, offsets, lines
+        depth += 1
+        if not query_depth and _local(name) == "query":
+            query_depth = depth
+            size, parts, offsets, lines = 0, [], [], []
+            after_cr = False
+
+    def end(_name: str) -> None:
+        nonlocal depth, query_depth
+        if depth == query_depth:
+            queries.append(("".join(parts), offsets, lines))
+            query_depth = 0
+        depth -= 1
+
+    def characters(value: str) -> None:
+        nonlocal size, after_cr
+        if not query_depth or not value:
+            return
+        previous_cr, after_cr = after_cr, value.endswith("\r")
+        if previous_cr and value.startswith("\n"):
+            value = value[1:]
+        if value:
+            # Без buffer_text Expat сохраняет позицию каждого фрагмента, включая ссылки на символы.
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
+            offsets.append(size)
+            lines.append(parser.CurrentLineNumber)
+            parts.append(value)
+            size += len(value)
+
+    def reject_doctype(*_args: object) -> None:
+        raise expat.ExpatError("DTD is not supported in a DCS template")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
+    parser.StartDoctypeDeclHandler = reject_doctype
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError:
+        # Незаконченный при редактировании XML: проверяем только уже закрытые запросы.
+        pass
+    return queries
+
+
+def scan_dcs_text(text: str, filename: str = "<dcs>") -> list:
+    """Запросы наборов данных схемы СКД."""
+    findings = []
+    for q, offsets, source_lines in _dcs_query_sources(text):
+        comments: dict[int, str] = {}
+        comment_lines: dict[int, int] = {}
+
+        def physical(pos: int) -> int:
+            return source_lines[bisect_right(offsets, pos) - 1]
+
+        def blank_query_match(match: re.Match[str]) -> str:
+            if match["comment"] is not None:
+                line = _query_line(1, q, match.start(), "")
+                comments[line] = match["comment"]
+                comment_lines[line] = physical(match.start())
+            return _blank_span(match[0])
+
+        code = _QUERY_NOISE.sub(blank_query_match, q)
+        scope = [(1, code)]
+        ignores, bad = _ignores(comments, code.split("\n"), filename)
+
+        def line_for(start: int, masked: str, pos: int, rule: str) -> int | None:
+            if rule not in ignores.get(_query_line(start, masked, pos, rule), ()):
+                return physical(pos)
+            return None
+
+        findings.extend(_query_alias_findings(scope, filename, line_for=line_for))
+        findings.extend(_query_table_findings(scope, filename, joins=True, line_for=line_for))
+        for f in bad:
+            f.line = comment_lines[f.line]
+        findings.extend(bad)
+    return sorted(findings, key=lambda f: f.line)
+
+
+def _is_dcs(path: Path) -> bool:
+    if path.suffix.lower() == ".dcs":
+        return True
+    if path.name.lower() != "template.xml":
+        return False
+    try:
+        with path.open("rb") as f:
+            return b"DataCompositionSchema" in f.read(400)
+    except OSError:
+        return False
+
+
 def scan_file(path: Path) -> list:
     try:
         text = path.read_text(encoding="utf-8-sig")
@@ -674,15 +985,16 @@ def scan_file(path: Path) -> list:
             text = path.read_text(encoding="cp1251")
         except OSError:
             return []
-    return scan_text(text, str(path))
+    return (scan_text if path.suffix.lower() == ".bsl" else scan_dcs_text)(text, str(path))
 
 
 def _iter_bsl(paths):
     for p in paths:
         p = Path(p)
         if p.is_dir():
-            yield from sorted(p.rglob("*.bsl"))
-        elif p.suffix.lower() == ".bsl" and p.is_file():
+            yield from sorted(f for f in p.rglob("*") if f.suffix.lower() in (".bsl", ".dcs", ".xml")
+                              and (f.suffix.lower() == ".bsl" or _is_dcs(f)))
+        elif p.is_file() and (p.suffix.lower() == ".bsl" or _is_dcs(p)):
             yield p
 
 
@@ -703,7 +1015,7 @@ def main(argv=None) -> int:
         prog="bsl_guard",
         description="Детектор граблей BSL: обращение к БД в цикле, несуществующий метод "
                     "общего модуля, псевдоним-ключевое слово в запросе и др.")
-    ap.add_argument("paths", nargs="+", help="файлы .bsl или каталоги")
+    ap.add_argument("paths", nargs="+", help="файлы .bsl, схемы СКД (.dcs, Template.xml) или каталоги")
     ap.add_argument("--json", action="store_true", help="вывод в JSON")
     ap.add_argument("--quiet", action="store_true", help="без вывода, только exit")
     ns = ap.parse_args(argv)
