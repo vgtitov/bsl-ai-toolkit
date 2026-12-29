@@ -122,6 +122,11 @@ def test_dcs_encoded_carriage_return_ends_inline_ignore() -> None:
         ("query-alias-keyword", 4)]
 
 
+def test_dcs_encoded_crlf_is_one_logical_line_break_for_standalone_ignore() -> None:
+    for ending in ("&#13;&#10;", "&#13;\n", "\r\n"):
+        assert dcs("SELECT 1\n// bsl-guard: ignore query-alias-keyword - стенд" + ending + " AS Where") == []
+
+
 def test_dcs_query_with_local_namespace_declaration_is_scanned() -> None:
     xml = '<DataCompositionSchema><query xmlns="urn:example:dcs">SELECT 1 AS Where</query></DataCompositionSchema>'
     assert [(f.code, f.line) for f in g.scan_dcs_text(xml)] == [("query-alias-keyword", 1)]

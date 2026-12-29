@@ -48,6 +48,8 @@
   python scripts/bsl_guard.py --quiet <path>       # только exit-код
 Точка входа для pre-commit — scripts/git-hooks/pre-commit (только staged *.bsl).
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -860,16 +862,18 @@ def _dcs_query_sources(text: str) -> list[tuple[str, list[int], list[int]]]:
     parser = expat.ParserCreate(namespace_separator="}")
     queries: list[tuple[str, list[int], list[int]]] = []
     depth = query_depth = size = 0
+    after_cr = False
     parts: list[str] = []
     offsets: list[int] = []
     lines: list[int] = []
 
     def start(name: str, _attrs: dict[str, str]) -> None:
-        nonlocal depth, query_depth, size, parts, offsets, lines
+        nonlocal depth, query_depth, size, after_cr, parts, offsets, lines
         depth += 1
         if not query_depth and _local(name) == "query":
             query_depth = depth
             size, parts, offsets, lines = 0, [], [], []
+            after_cr = False
 
     def end(_name: str) -> None:
         nonlocal depth, query_depth
@@ -879,12 +883,18 @@ def _dcs_query_sources(text: str) -> list[tuple[str, list[int], list[int]]]:
         depth -= 1
 
     def characters(value: str) -> None:
-        nonlocal size
-        if query_depth and value:
+        nonlocal size, after_cr
+        if not query_depth or not value:
+            return
+        previous_cr, after_cr = after_cr, value.endswith("\r")
+        if previous_cr and value.startswith("\n"):
+            value = value[1:]
+        if value:
             # Без buffer_text Expat сохраняет позицию каждого фрагмента, включая ссылки на символы.
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
             offsets.append(size)
             lines.append(parser.CurrentLineNumber)
-            parts.append(value.replace("\r", "\n"))
+            parts.append(value)
             size += len(value)
 
     def reject_doctype(*_args: object) -> None:
