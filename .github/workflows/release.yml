@@ -49,7 +49,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           python scripts/release_guard.py notes "$TAG" > dist/notes.md
-          printf '\n\n---\nВ архиве `ai_debug-src.zip` — исходник расширения (импорт в 1C:EDT). Собранный `ai_debug.cfe` прикладывается с машины, где есть платформа 1С: `scripts/build_ai_debug_cfe.py --upload <tag>` (см. `docs/RELEASING.md`).\n' >> dist/notes.md
+          printf '\n\n---\nВ архиве `ai_debug-src.zip` — исходники расширения для 1C:EDT.\n' >> dist/notes.md
 
       - name: Create GitHub Release
         env:
