@@ -427,6 +427,7 @@ def _root_modules(root: Path) -> dict:
 
 
 _INDEX_CACHE = {}
+_ROOT_PROBLEMS = {}      # корень из BSL_GUARD_EXTRA_ROOTS: почему не подключён
 _CACHE_VERSION = 1
 
 
@@ -440,6 +441,22 @@ def _is_extension(root: Path) -> bool:
         if f.is_file():
             return "configurationextensionpurpose" in _read(f).lower()
     return False
+
+
+def _extra_root(path: Path):
+    """Каталог исходников по корню из BSL_GUARD_EXTRA_ROOTS: сам, `src` или единственный в каталоге репозитория
+    (`src/<конфигурация>/src`). Не нашли или нашли несколько — None и причина: молчать нельзя, иначе человек
+    считает, что методы сверены."""
+    for r in (path, path / "src"):
+        if (r / "CommonModules").is_dir():
+            return r
+    found = sorted({d.parent for mask in ("*", "*/src", "src/*", "src/*/src") for d in path.glob(mask + "/CommonModules")
+                    if d.is_dir()})
+    if len(found) == 1:
+        return found[0]
+    _ROOT_PROBLEMS[path] = ("там несколько конфигураций, укажи одну: " + ", ".join(map(str, found)) if found
+                            else "каталога CommonModules там нет, укажи каталог исходников конфигурации")
+    return None
 
 
 def _modules_index(root: Path) -> dict:
@@ -457,8 +474,10 @@ def _modules_index(root: Path) -> dict:
         return _INDEX_CACHE[key]
     merged, root_own = {}, set()
     for i, r in enumerate([root, *extra]):
-        if not (r / "CommonModules").is_dir() and (r / "src" / "CommonModules").is_dir():
-            r = r / "src"
+        if i:
+            r = _extra_root(r)
+            if r is None:
+                continue
         for low, (name, own, methods) in _root_modules(r).items():
             if i == 0 and own:
                 root_own.add(low)
@@ -669,8 +688,13 @@ def _iter_bsl(paths):
 
 def scan_paths(paths) -> list:
     findings = []
+    _ROOT_PROBLEMS.clear()
+    _INDEX_CACHE.clear()
     for f in _iter_bsl(paths):
         findings.extend(scan_file(f))
+    findings += [Finding("BSL_GUARD_EXTRA_ROOTS", 0, "extra-root-unusable",
+                         f"{root}: {why}. Методы общих модулей основной конфигурации НЕ проверены", WARNING)
+                 for root, why in _ROOT_PROBLEMS.items()]
     return findings
 
 

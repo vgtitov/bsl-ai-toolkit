@@ -582,6 +582,28 @@ def test_extra_only_module_stays_warning_with_two_extra_roots(tmp_path, monkeypa
     assert [(f.line, f.severity) for f in found] == [(2, "warning")]
 
 
+def test_extra_root_is_found_in_repo_or_reported(tmp_path, monkeypatch, capsys):
+    """Указан каталог репозитория, а исходники глубже (src/<конфигурация>/src): берём их. Не нашли или их
+    несколько — предупреждение, а не тишина, похожая на «ошибок нет»."""
+    ext = _edt_root(tmp_path, "ext/src", extension=True)
+    caller = _edt_module(ext, "мр_Модуль", "Процедура П() Экспорт\n    ОбщийМодуль1.Нет();\nКонецПроцедуры\n")
+    _edt_module(_edt_root(tmp_path, "repo/src/base/src"), "ОбщийМодуль1", _LIB)
+    m = _mod()
+
+    def codes(root):
+        monkeypatch.setenv("BSL_GUARD_EXTRA_ROOTS", str(root))
+        return [f.code for f in m.scan_paths([caller])]
+
+    for root in ("repo", "repo/src", "repo/src/base", "repo/src/base/src"):
+        assert codes(tmp_path / root) == ["unknown-module-method"], root
+    assert codes(tmp_path / "нет") == ["extra-root-unusable"]
+    _edt_module(_edt_root(tmp_path, "repo/src/other/src"), "ОбщийМодуль1", _LIB)
+    assert codes(tmp_path / "repo") == ["extra-root-unusable"]
+    assert m.main([str(caller)]) == 0 and "НЕ проверены" in capsys.readouterr().out
+    base = _edt_module(_edt_root(tmp_path, "y/src"), "ОбщийМодуль2", "Процедура П() Экспорт\nКонецПроцедуры\n")
+    assert m.scan_paths([base]) == []                    # не расширение: переменная к нему не относится
+
+
 def test_extra_roots_ignored_outside_extension(tmp_path, monkeypatch):
     """Переменная задана под расширение A, а файл из основной конфигурации Y: модули A
     к Y не подмешиваются, своя ошибка Y остаётся блокирующей."""
