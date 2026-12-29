@@ -134,7 +134,7 @@ def test_edt_clone_takes_only_given_languages_and_ide_defaults(tmp_path):
 
 
 def test_cfg_first_child_into_empty_child_objects(tmp_path):
-    reg = _write(tmp_path, "Регистр.xml", CFG_HEAD.replace("\r\n", "\n") + """\t<InformationRegister uuid="r0000000-0000-0000-0000-000000000001">
+    reg = _write(tmp_path, "Регистр.xml", CFG_HEAD.replace("\r\n", "\n") + """\t<InformationRegister uuid="a0000000-0000-0000-0000-000000000001">
 \t\t<Properties>
 \t\t\t<Name>Регистр</Name>
 \t\t</Properties>
@@ -153,7 +153,7 @@ def test_cfg_first_child_into_empty_child_objects(tmp_path):
 @pytest.mark.parametrize("eol", ["\r\n", "\n"])
 def test_first_child_keeps_file_line_endings(tmp_path, eol):
     """Донор с CRLF, целевой файл — с CRLF или LF: в результате один стиль перевода строки."""
-    text = (CFG_HEAD.replace("\r\n", "\n") + "\t<InformationRegister uuid=\"r0000000-0000-0000-0000-00000000000a\">\n"
+    text = (CFG_HEAD.replace("\r\n", "\n") + "\t<InformationRegister uuid=\"a0000000-0000-0000-0000-00000000000a\">\n"
             "\t\t<Properties>\n\t\t\t<Name>Регистр</Name>\n\t\t</Properties>\n\t\t<ChildObjects/>\n"
             "\t</InformationRegister>\n</MetaDataObject>").replace("\n", eol)
     reg = _write(tmp_path, "Регистр.xml", text)
