@@ -111,6 +111,22 @@ def test_dcs_query_ignores_close_tag_in_cdata() -> None:
     assert [(f.code, f.line) for f in g.scan_dcs_text(xml)] == [("query-alias-keyword", 3)]
 
 
+def test_dcs_xml_comment_does_not_end_query_comment_or_shift_alias() -> None:
+    assert dcs("SELECT 1 // explanation <!-- inside\n XML --> AS Where") == []
+    assert dcs("SELECT 1 <!-- inside\n XML --> AS Where") == [("query-alias-keyword", 5)]
+    assert dcs("SELECT 1 AS Whe<!-- inside\n XML -->re") == [("query-alias-keyword", 4)]
+
+
+def test_dcs_encoded_carriage_return_ends_inline_ignore() -> None:
+    assert dcs("SELECT 1 // bsl-guard: ignore query-alias-keyword - стенд&#13; AS Where") == [
+        ("query-alias-keyword", 4)]
+
+
+def test_dcs_query_with_local_namespace_declaration_is_scanned() -> None:
+    xml = '<DataCompositionSchema><query xmlns="urn:example:dcs">SELECT 1 AS Where</query></DataCompositionSchema>'
+    assert [(f.code, f.line) for f in g.scan_dcs_text(xml)] == [("query-alias-keyword", 1)]
+
+
 def test_template_xml_is_scanned_only_for_dcs(tmp_path):
     q = HEAD + "ВЫБРАТЬ 1 ИЗ РегистрНакопления.П.Обороты(, , Запись, ) КАК Т</query></dataSet></DataCompositionSchema>"
     for name, text in (("a", q), ("b", q.replace("DataCompositionSchema", "SpreadsheetDocument"))):

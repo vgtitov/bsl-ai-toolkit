@@ -50,16 +50,17 @@
 """
 import argparse
 import hashlib
-import html
 import json
 import os
 import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from bisect import bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers import expat
 
 # --- Windows-консоль по умолчанию cp1251; печать кириллицы её роняет ------------
 for _s in (sys.stdout, sys.stderr):
@@ -302,7 +303,11 @@ _INTERCEPTOR = re.compile(
 _MODULE_CALL = re.compile(r"(?<![\w.&~])(\w+)\s*\.\s*(\w+)\s*\(")
 
 
-def _query_alias_findings(strings, filename):
+def _query_line(start: int, text: str, pos: int, _code: str) -> int:
+    return start + text.count("\n", 0, pos)
+
+
+def _query_alias_findings(strings, filename, line_for: Callable[[int, str, int, str], int | None] = _query_line):
     out = []
     for start_line, raw in strings:
         s = _blank_query_noise(raw)
@@ -311,8 +316,11 @@ def _query_alias_findings(strings, filename):
         for m in _QUERY_ALIAS.finditer(s):
             word = m.group(1)
             if word.lower() in _QUERY_RESERVED:
+                line = line_for(start_line, s, m.start(), "query-alias-keyword")
+                if line is None:
+                    continue
                 out.append(Finding(
-                    filename, start_line + s.count("\n", 0, m.start()), "query-alias-keyword",
+                    filename, line, "query-alias-keyword",
                     f"псевдоним «{word}» в запросе — ключевое слово языка запросов, платформа "
                     "упадёт «Ожидается имя»; дай смысловой псевдоним"))
     return out
@@ -359,11 +367,14 @@ def _call_args(s, start):
     return [], len(s)
 
 
-def _query_table_findings(strings, filename, joins=False):
+def _query_table_findings(strings, filename, joins=False,
+                          line_for: Callable[[int, str, int, str], int | None] = _query_line):
     out = []
 
     def add(start_line, s, pos, code, message):
-        out.append(Finding(filename, start_line + s.count("\n", 0, pos), code, message, WARNING))
+        line = line_for(start_line, s, pos, code)
+        if line is not None:
+            out.append(Finding(filename, line, code, message, WARNING))
 
     for start_line, raw in strings:
         if not _QUERY_TEXT.search(raw):
@@ -844,78 +855,84 @@ def scan_text(text: str, filename: str = "<text>") -> list:
     return sorted(findings + bad, key=lambda f: f.line)
 
 
-_DCS_XML_SPECIAL = r"<!\[CDATA\[(?P<cdata>.*?)\]\]>|<!--.*?-->|<\?.*?\?>"
-_DCS_XML_MARKUP = re.compile(
-    _DCS_XML_SPECIAL + r"|<(?P<closing>/)?(?P<query>(?:[\w.-]+:)?query)\s*>", re.DOTALL)
-_DCS_XML_TEXT = re.compile(
-    _DCS_XML_SPECIAL + r"|(?P<entity>&(?:amp|lt|gt|apos|quot|#[0-9]+|#x[0-9a-fA-F]+);)", re.DOTALL)
+def _dcs_query_sources(text: str) -> list[tuple[str, list[int], list[int]]]:
+    """Извлекает запросы и сопоставляет смещения в них с физическими строками XML."""
+    parser = expat.ParserCreate(namespace_separator="}")
+    queries: list[tuple[str, list[int], list[int]]] = []
+    depth = query_depth = size = 0
+    parts: list[str] = []
+    offsets: list[int] = []
+    lines: list[int] = []
 
+    def start(name: str, _attrs: dict[str, str]) -> None:
+        nonlocal depth, query_depth, size, parts, offsets, lines
+        depth += 1
+        if not query_depth and _local(name) == "query":
+            query_depth = depth
+            size, parts, offsets, lines = 0, [], [], []
 
-def _dcs_query_spans(text: str) -> Iterator[tuple[int, str]]:
-    """Выделяет запросы, не принимая текст CDATA или комментария за теги."""
-    opening = None
-    line, previous = 1, 0
-    for markup in _DCS_XML_MARKUP.finditer(text):
-        if not markup["query"]:
-            continue
-        if not markup["closing"]:
-            opening = markup
-            line += text.count("\n", previous, markup.end())
-            previous = markup.end()
-        elif opening is not None and markup["query"] == opening["query"]:
-            yield line, text[opening.end():markup.start()]
-            opening = None
+    def end(_name: str) -> None:
+        nonlocal depth, query_depth
+        if depth == query_depth:
+            queries.append(("".join(parts), offsets, lines))
+            query_depth = 0
+        depth -= 1
 
+    def characters(value: str) -> None:
+        nonlocal size
+        if query_depth and value:
+            # Без buffer_text Expat сохраняет позицию каждого фрагмента, включая ссылки на символы.
+            offsets.append(size)
+            lines.append(parser.CurrentLineNumber)
+            parts.append(value.replace("\r", "\n"))
+            size += len(value)
 
-def _dcs_query_source(raw: str, start: int) -> tuple[str, list[int]]:
-    """Возвращает текст запроса и физическую XML-строку для каждой логической строки."""
-    source_lines = [start]
-    parts = []
-    physical = start
-    offset = 0
+    def reject_doctype(*_args: object) -> None:
+        raise expat.ExpatError("DTD is not supported in a DCS template")
 
-    def append_physical(value: str) -> None:
-        nonlocal physical
-        parts.append(value)
-        end = physical + value.count("\n")
-        source_lines.extend(range(physical + 1, end + 1))
-        physical = end
-
-    for match in _DCS_XML_TEXT.finditer(raw):
-        append_physical(raw[offset:match.start()])
-        if match["entity"]:
-            value = html.unescape(match[0])
-            parts.append(value)
-            source_lines.extend([physical] * value.count("\n"))
-        elif match["cdata"] is not None:
-            append_physical(match["cdata"])
-        else:
-            append_physical(_blank_span(match[0]))
-        offset = match.end()
-    append_physical(raw[offset:])
-    return "".join(parts), source_lines
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
+    parser.StartDoctypeDeclHandler = reject_doctype
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError:
+        # Незаконченный при редактировании XML: проверяем только уже закрытые запросы.
+        pass
+    return queries
 
 
 def scan_dcs_text(text: str, filename: str = "<dcs>") -> list:
     """Запросы наборов данных схемы СКД."""
     findings = []
-    for start, raw in _dcs_query_spans(text):
-        q, source_lines = _dcs_query_source(raw, start)
+    for q, offsets, source_lines in _dcs_query_sources(text):
         comments: dict[int, str] = {}
+        comment_lines: dict[int, int] = {}
+
+        def physical(pos: int) -> int:
+            return source_lines[bisect_right(offsets, pos) - 1]
 
         def blank_query_match(match: re.Match[str]) -> str:
             if match["comment"] is not None:
-                comments[q.count("\n", 0, match.start()) + 1] = match["comment"]
+                line = _query_line(1, q, match.start(), "")
+                comments[line] = match["comment"]
+                comment_lines[line] = physical(match.start())
             return _blank_span(match[0])
 
         code = _QUERY_NOISE.sub(blank_query_match, q)
         scope = [(1, code)]
-        query_findings = _query_alias_findings(scope, filename) + _query_table_findings(scope, filename, joins=True)
         ignores, bad = _ignores(comments, code.split("\n"), filename)
-        active = [f for f in query_findings if f.code not in ignores.get(f.line, ())]
-        for f in active + bad:
-            f.line = source_lines[f.line - 1]
-            findings.append(f)
+
+        def line_for(start: int, masked: str, pos: int, rule: str) -> int | None:
+            if rule not in ignores.get(_query_line(start, masked, pos, rule), ()):
+                return physical(pos)
+            return None
+
+        findings.extend(_query_alias_findings(scope, filename, line_for=line_for))
+        findings.extend(_query_table_findings(scope, filename, joins=True, line_for=line_for))
+        for f in bad:
+            f.line = comment_lines[f.line]
+        findings.extend(bad)
     return sorted(findings, key=lambda f: f.line)
 
 
