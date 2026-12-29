@@ -43,7 +43,7 @@ def _run(script: str, *args: str) -> tuple[int, str]:
 def findings_for(path: str) -> list[str]:
     low = path.lower()
     notes = []
-    if low.endswith(".bsl"):
+    if low.endswith((".bsl", ".dcs")) or os.path.basename(low) == "template.xml":
         rc, out = _run("bsl_guard.py", path)
         if out:   # предупреждения приходят с кодом 0, но агенту их тоже надо видеть
             notes.append("bsl_guard — грабли BSL (запрос в цикле, несуществующий метод, ...):\n" + out)
