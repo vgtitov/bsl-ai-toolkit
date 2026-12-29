@@ -58,11 +58,29 @@ def load_dotenv_defaults(*dirs):
 
 def load_launch_env(*dirs):
     """Окружение при запуске сервера: `${ZABBIX_TOKEN:-}` из .mcp.json приходит пустой строкой — это
-    «не задано», значение берём из .env. Общий загрузчик пустое не трогает: для пароля ИБ пусто — значение."""
+    «не задано», значение берём из .env. Общий загрузчик пустое не трогает: для пароля ИБ пусто — значение.
+    Адрес из окружения, а токен из .env с другим адресом — разные сервисы: такой токен не берём."""
     for k in ("ZABBIX_URL", "ZABBIX_TOKEN", "PROMETHEUS_URL"):
         if not os.environ.get(k):
             os.environ.pop(k, None)
-    return load_dotenv_defaults(*dirs)
+    env_url = os.environ.pop("ZABBIX_URL", "")
+    added = load_dotenv_defaults(*dirs)
+    if env_url:
+        file_url = added.pop("ZABBIX_URL", "")
+        os.environ["ZABBIX_URL"] = env_url
+        if "ZABBIX_TOKEN" in added and file_url and _origin(file_url) != _origin(env_url):
+            del added["ZABBIX_TOKEN"], os.environ["ZABBIX_TOKEN"]
+    return added
+
+
+def _origin(url):
+    """(схема, узел, порт) адреса — к нему привязан токен; путь и регистр узла не важны."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url if "://" in url else "http://" + url)
+        return u.scheme.lower(), (u.hostname or "").lower(), u.port or {"http": 80, "https": 443}.get(u.scheme.lower())
+    except ValueError:
+        return None                                  # кривой адрес ни с чем не совпадёт
 
 # Стартовая строка события ТЖ: mm:ss.микросек-<длительность>,<Событие>,<остальное>
 _EVENT_RE = re.compile(r"^(\d\d):(\d\d)\.(\d+)-(\d+),(.*)$")
@@ -528,15 +546,48 @@ def diagnose_metrics(metrics, cores=None):
 # метрик по JSON-RPC API. Токен — read-only пользователь, из env ZABBIX_TOKEN.
 # ============================================================================
 
-def _http_post_json(url, payload, headers=None):  # pragma: no cover — реальный HTTP, в тестах подменяется
+def zabbix_credentials(url="", token="", preset_url=""):
+    """(url, токен). Токен из ZABBIX_TOKEN уходит только настроенному сервису: ZABBIX_URL или адресу пресета.
+    Для другого адреса токен передают явно, иначе чужой сервер получил бы его в заголовке."""
+    env_url = os.environ.get("ZABBIX_URL", "")
+    target = url or env_url or preset_url
+    if token or not target:
+        return target, token
+    env_token = os.environ.get("ZABBIX_TOKEN", "")
+    trusted = {_origin(u) for u in (env_url, preset_url) if u} - {None}
+    if env_token and _origin(target) not in trusted:
+        raise RuntimeError("адрес не совпадает с настроенным Zabbix (ZABBIX_URL или пресет контура): "
+                           "ZABBIX_TOKEN туда не отправляю, передай token для этого адреса явно")
+    return target, env_token
+
+
+def _http_post_json(url, payload, headers=None):
     import urllib.request
     import json as _json
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):  # urllib переносит Authorization на новый адрес
+            return None
+
     h = {"Content-Type": "application/json-rpc"}
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, data=_json.dumps(payload).encode("utf-8"), headers=h)
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=60) as r:
         return _json.loads(r.read().decode("utf-8"))
+
+
+def _safe_error(text, *secrets, limit=300):
+    """Текст ошибки сервера для показа: без токенов, паролей и длинных хвостов."""
+    text = str(text or "")
+    for s in secrets:
+        if s:
+            text = text.replace(str(s), "***")
+    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1***", text)
+    text = re.sub(r"\b[0-9a-fA-F]{32,}\b", "***", text)                          # сессия и API-токен Zabbix
+    text = re.sub(r"(?i)(\b(?:auth|token|sessionid|password|passwd)\b[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&}]+", r"\1***", text)
+    text = re.sub(r"(://)[^/\s@]+@", r"\1***@", text)
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def _post_supports_headers(post):
@@ -555,15 +606,20 @@ def _zbx_call(url, method, params, auth=None, _post=None):
     не принимает headers (старая сигнатура, по inspect), fallback — auth в payload (<7.2)."""
     payload = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1}
     post = _post or _http_post_json
-    if _post_supports_headers(post):
-        resp = post(url, payload, {"Authorization": f"Bearer {auth}"} if auth else None)
-    else:
-        if auth:
-            payload["auth"] = auth
-        resp = post(url, payload)
+    secrets = (auth, (params or {}).get("password") if isinstance(params, dict) else None)
+    try:
+        if _post_supports_headers(post):
+            resp = post(url, payload, {"Authorization": f"Bearer {auth}"} if auth else None)
+        else:
+            if auth:
+                payload["auth"] = auth
+            resp = post(url, payload)
+    except (OSError, ValueError) as e:                # сеть, HTTP-код, не-JSON; from None: в цепочке остался бы секрет
+        raise RuntimeError(_safe_error(f"Zabbix {method}: {type(e).__name__}: {e}", *secrets)) from None
     if isinstance(resp, dict) and resp.get("error"):
         e = resp["error"]
-        raise RuntimeError(f"Zabbix API error: {e.get('message', '')} {e.get('data', '')}".strip())
+        e = f"{e.get('message', '')} {e.get('data', '')}" if isinstance(e, dict) else e
+        raise RuntimeError(_safe_error(f"Zabbix API error: {e}".strip(), *secrets))
     return resp.get("result") if isinstance(resp, dict) else resp
 
 
@@ -1135,9 +1191,10 @@ def resolve_zabbix_scope(contour="", url="", token="", dashboardid="", hosts=Non
     поведение (window_hours по умолчанию 1). Возвращает готовые параметры съёма
     + служебное из пресета (onec_profile, storage_map_base) для такта синтеза."""
     preset = resolve_zabbix_contour(contour, contours_path) if contour else {}
+    url, auth = zabbix_credentials(url, token, preset.get("url", ""))
     return {"contour": contour or "",
-            "url": url or os.environ.get("ZABBIX_URL", "") or preset.get("url", ""),
-            "token": token or os.environ.get("ZABBIX_TOKEN", ""),
+            "url": url,
+            "token": auth,
             "dashboardid": dashboardid or preset.get("dashboards", ""),
             "hosts": list(hosts) if hosts else list(preset.get("hosts") or []),
             "window_hours": float(window_hours) if window_hours is not None else float(preset.get("window_hours") or 1.0),
@@ -1685,11 +1742,10 @@ try:
     def zabbix_problems_tool(url: str = "", token: str = "", recent: bool = True) -> list:
         """ОПЦИОНАЛЬНО: текущие проблемы из Zabbix (когда доступен только он). url/token — или из env
         ZABBIX_URL/ZABBIX_TOKEN (read-only пользователь). Read-only (problem.get)."""
-        url = url or os.environ.get("ZABBIX_URL", "")
-        token = token or os.environ.get("ZABBIX_TOKEN", "")
+        url, auth = zabbix_credentials(url, token)
         if not url:
             return [{"error": "укажи url или env ZABBIX_URL (read-only)"}]
-        return zabbix_problems(url, auth=token or None, recent=recent)
+        return zabbix_problems(url, auth=auth or None, recent=recent)
 
     @mcp.tool()
     def bsp_apdex_parse_tool(source: str, default_t: float = 1.0) -> dict:
@@ -1704,21 +1760,19 @@ try:
         """Универсальный READ-ONLY вызов Zabbix API (whitelist: только *.get / apiinfo.version /
         *.export). Покрывает всё, чего нет в составных инструментах: host.get, trigger.get,
         item.get, dashboard.get... url/token — или env ZABBIX_URL/ZABBIX_TOKEN."""
-        url = url or os.environ.get("ZABBIX_URL", "")
-        token = token or os.environ.get("ZABBIX_TOKEN", "")
+        url, auth = zabbix_credentials(url, token)
         if not url:
             return [{"error": "укажи url или env ZABBIX_URL"}]
-        return zabbix_api(url, method, params or {}, auth=token or None)
+        return zabbix_api(url, method, params or {}, auth=auth or None)
 
     @mcp.tool()
     def zabbix_dashboard_items_tool(dashboardid: str, url: str = "", token: str = "") -> dict:
         """Элементы данных (items) с дашборда Zabbix: виджеты-item + виджеты-график → items.
         Работает с любым дашбордом (dashboardid из URL: ...dashboardid=408). Read-only."""
-        url = url or os.environ.get("ZABBIX_URL", "")
-        token = token or os.environ.get("ZABBIX_TOKEN", "")
+        url, auth = zabbix_credentials(url, token)
         if not url:
             return {"error": "укажи url или env ZABBIX_URL"}
-        return zabbix_dashboard_items(url, auth=token or None, dashboardid=dashboardid)
+        return zabbix_dashboard_items(url, auth=auth or None, dashboardid=dashboardid)
 
     @mcp.tool()
     def zabbix_perf_report_tool(contour: str = "", dashboardid: str = "", hosts: "list | None" = None,
