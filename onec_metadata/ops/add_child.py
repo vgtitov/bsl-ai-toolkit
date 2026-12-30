@@ -264,6 +264,13 @@ def add_child(object_path: Path, kind: str, name: str, synonym: "str | dict[str,
     tref = type_ref if typed else None
 
     is_mdo = str(object_path).endswith(".mdo")
+    if kind == "EnumValue" and parent is None and _is_adopted(object_path):
+        # Загрузка, CheckConfig и UpdateDBCfg расширения проходят, а в сеансе значения нет:
+        # `Перечисления.X.Новое` — «Поле объекта не обнаружено» (8.3.27, совместимость 8.3.21).
+        raise OpPreconditionError(
+            f"Значение '{name}' в ЗАИМСТВОВАННОЕ перечисление расширение не добавит: загрузка и "
+            "CheckConfig пройдут, но в сеансе значения не будет. Новое значение — правкой "
+            "основной конфигурации")
     if donor is not None:
         if str(donor).endswith(".mdo") != is_mdo:
             raise OpPreconditionError("Формат донора должен совпадать с целевым")
@@ -276,6 +283,11 @@ def add_child(object_path: Path, kind: str, name: str, synonym: "str | dict[str,
         _add_edt(object_path, edt_tag, name, synonym, tref, parent, donor)
     else:
         _add_configurator(object_path, cfg_tag, name, synonym, tref, parent, donor)
+
+
+def _is_adopted(path: Path) -> bool:
+    text = path.read_text(encoding="utf-8-sig")
+    return "<objectBelonging>Adopted" in text or "<ObjectBelonging>Adopted" in text
 
 
 def _cfg_donor_sample(donor_path: Path, tag: str):

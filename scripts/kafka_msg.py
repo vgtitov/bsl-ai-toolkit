@@ -77,8 +77,8 @@ class Registry:
         """{'id', 'version', 'schema'} версии (`latest` или номер)."""
         return _no_refs(_get_json(f"{self.url}/subjects/{urllib.parse.quote(topic)}-value/versions/{v}"))
 
-    def by_id(self, sid):
-        return _no_refs(_get_json(f"{self.url}/schemas/ids/{int(sid)}"))["schema"]
+    def by_id(self, sid, *, timeout: float = 20):
+        return _no_refs(_get_json(f"{self.url}/schemas/ids/{int(sid)}", timeout=timeout))["schema"]
 
 
 def _no_refs(info):
