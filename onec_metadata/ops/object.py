@@ -27,6 +27,8 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from onec_metadata.ops import OpPreconditionError
+from onec_metadata.ops import http_service as hs
+from onec_metadata.ops import service_kinds as sk
 from onec_metadata.validate import validate_name, validate_object_ref
 
 TPL = Path(__file__).resolve().parents[1] / "templates" / "objects"
@@ -46,6 +48,11 @@ RU = {
     "Constant": ("Константа", ["Констант\\w*"]),
     "DataProcessor": ("Обработка", ["Обработк\\w*"]),
     "Report": ("Отчет", ["Отчет\\w*"]),
+    "EventSubscription": ("ПодпискаНаСобытие", ["ПодпискаНаСобытие", "ПодпискиНаСобытия"]),
+    "ScheduledJob": ("РегламентноеЗадание", ["Регламентн\\w*Задани\\w*"]),
+    "HTTPService": ("HTTPСервис", ["HTTPСервис\\w*"]),
+    "Role": ("Роль", ["Роль", "Роли"]),
+    "CommonForm": ("ОбщаяФорма", ["ОбщаяФорма", "ОбщиеФормы"]),
 }
 KIND_ALIASES = {k.lower(): k for k in SUPPORTED} | {ru.lower(): k for k, (ru, _) in RU.items()}
 
@@ -78,12 +85,24 @@ class Project:
     prefix: str
     newline: str
 
-    def main_file(self, kind: str, name: str) -> Path:
+    def _kind_dir(self, kind: str, name: str) -> Path:
+        """Каталог вида; имя и путь проверяются здесь, до любого чтения и записи: `..`, разделители и ссылка
+        каталога наружу не должны увести операцию за пределы дерева."""
+        if not re.fullmatch(sk._IDENT, name or ""):
+            raise OpPreconditionError(f"имя объекта '{name}' недопустимо: буква или _, дальше буквы, цифры и _")
         d = self.root / META["kinds"][kind]["dir"]
+        root = self.root.resolve()
+        for path in (d / name, d / f"{name}.xml", d / name / f"{name}.mdo"):
+            if not path.resolve().is_relative_to(root):
+                raise OpPreconditionError(f"{kind}.{name}: {path} ведёт за пределы дерева {root}")
+        return d
+
+    def main_file(self, kind: str, name: str) -> Path:
+        d = self._kind_dir(kind, name)
         return d / name / f"{name}.mdo" if self.fmt == "edt" else d / f"{name}.xml"
 
     def object_paths(self, kind: str, name: str) -> list[Path]:
-        d = self.root / META["kinds"][kind]["dir"]
+        d = self._kind_dir(kind, name)
         return [d / name] if self.fmt == "edt" else [d / f"{name}.xml", d / name]
 
 
@@ -297,8 +316,9 @@ def _write_atomic(path: Path, text: str) -> None:
             os.unlink(tmp)
 
 
-def _commit_new(p: Project, path: Path, text: str, manifest_text: str) -> None:
-    """Новый файл объекта + манифест. Сбой на манифесте — файл объекта убирается."""
+def _commit_new(p: Project, path: Path, text: str, manifest_text: str,
+                extra: list[tuple[Path, str]] = ()) -> None:
+    """Новый файл объекта (+ свои файлы рядом, напр. расписание) + манифест. Сбой — всё новое убирается."""
     text = text.replace("\n", p.newline)                # эталоны в репо — LF; цель — как её манифест
     if p.fmt == "cfg":
         text = "﻿" + text
@@ -309,12 +329,23 @@ def _commit_new(p: Project, path: Path, text: str, manifest_text: str) -> None:
         d = d.parent
     path.parent.mkdir(parents=True, exist_ok=True)
     created_file = False
+    written: list[Path] = []
     try:
         with open(path, "xb") as f:
             created_file = True
             f.write(text.encode("utf-8"))
+        for xp, xt in extra:
+            xp.parent.mkdir(parents=True, exist_ok=True)
+            with open(xp, "xb") as f:
+                written.append(xp)
+                f.write(((("﻿" if p.fmt == "cfg" else "") + xt).replace("\n", p.newline)).encode("utf-8"))
         _write_atomic(p.manifest, manifest_text)
     except BaseException:
+        for xp in written:
+            xp.unlink(missing_ok=True)
+            for d in (xp.parent, xp.parent.parent):
+                if d != path.parent and d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
         if created_file:
             path.unlink(missing_ok=True)
             for d in possible_dirs:
@@ -335,15 +366,30 @@ def _check_absent(p: Project, kind: str, name: str) -> None:
 
 def add(src: Path, kind: str, name: str, synonyms: dict[str, str] | None = None, *,
         context: str | None = None, privileged: bool = False, periodicity: str | None = None,
-        write_mode: str | None = None, register_type: str | None = None) -> Path:
-    """Собственный объект по эталону IDE. Возвращает путь к файлу объекта."""
+        write_mode: str | None = None, register_type: str | None = None,
+        subscription: "sk.Subscription | None" = None, job: "sk.Job | None" = None,
+        http: "hs.HttpService | None" = None, name_prefix: str | None = None) -> Path:
+    """Собственный объект по эталону IDE. Возвращает путь к файлу объекта.
+
+    `name_prefix` — префикс имени в расширении, если команда договорилась о своём, а не о `NamePrefix`
+    манифеста (напр. NamePrefix `Ext_`, а объекты — `ext`)."""
     kind = resolve_kind(kind)
     validate_name(name)
     synonyms = dict(synonyms or {})
     p = open_project(src)
-    if p.extension and not name.lower().startswith(p.prefix.lower()):
+    prefix = p.prefix if name_prefix is None else name_prefix
+    if p.extension and not name.lower().startswith(prefix.lower()):
         raise OpPreconditionError(f"в расширении имя собственного объекта начинается с префикса "
-                                  f"'{p.prefix}': {p.prefix}{name}?")
+                                  f"'{prefix}': {prefix}{name}? (договорённость команды о другом префиксе — "
+                                  "--name-prefix)")
+    if (subscription is not None) != (kind == "EventSubscription"):
+        raise OpPreconditionError("--source/--event/--handler — только для подписки на событие, и для неё обязательны")
+    if (job is not None) != (kind == "ScheduledJob"):
+        raise OpPreconditionError("--method и свойства задания — только для регламентного задания, "
+                                  "и --method для него обязателен")
+    if (http is not None) != (kind == "HTTPService"):
+        raise OpPreconditionError("--root-url и свойства сервиса — только для HTTP-сервиса, и --root-url для него "
+                                  "обязателен")
     variant = ""
     if kind == "CommonModule":
         if context not in CM_CONTEXT:
@@ -365,13 +411,43 @@ def add(src: Path, kind: str, name: str, synonyms: dict[str, str] | None = None,
         if given[opt] not in allowed:
             raise OpPreconditionError(f"--{opt.replace('_', '-')} {given[opt]}: допустимо {'|'.join(allowed)}")
     _check_absent(p, kind, name)
+    if subscription is not None:
+        subscription = sk.prepare_subscription(p.root, p.fmt, subscription)
+    if job is not None:
+        job = sk.prepare_job(p.root, p.fmt, job)
+    if http is not None:
+        http = hs.prepare(http)
     text = render(_template(p.fmt, "own", kind + (f"@{variant}" if variant else "")), p.fmt, name, synonyms)
     for opt, (tag, default, _) in params.items():
         text = (_set_edt_prop(text, kind, tag, given[opt], default) if p.fmt == "edt"
                 else _set_cfg_prop(text, tag, given[opt]))
+    obj_dir = p.root / META["kinds"][kind]["dir"] / name
+    # свои файлы вида рядом с объектом (форма общей формы, пустые права роли) — по эталону IDE
+    extra = [(obj_dir / rel, (TPL / p.fmt / "own" / tpl).read_text(encoding="utf-8"))
+             for rel, tpl in META["kinds"][kind].get("files", {}).get(p.fmt, {}).items()]
+    if http is not None:
+        text = hs.fill(text, p.fmt, http, lambda t, tag, v, d: _set_edt_prop(t, kind, tag, v, d))
+    if subscription is not None:
+        text = sk.fill_subscription(text, p.fmt, subscription)
+    if job is not None:
+        text = sk.fill_job(text, p.fmt, job, lambda t, tag, v, d: _set_edt_prop(t, kind, tag, v, d))
+        if job.repeat_seconds:
+            rel, sched = sk.schedule(p.fmt, job.repeat_seconds)
+            extra.append((obj_dir / rel, sched))
     path = p.main_file(kind, name)
-    _commit_new(p, path, text, _manifest_add(p, kind, name))
+    _commit_new(p, path, text, _manifest_add(p, kind, name), extra)
     return path
+
+
+def change_sources(src: Path, name: str, add: list[str] = (), remove: list[str] = ()) -> list[str]:
+    """Состав источников существующей подписки на событие. Возвращает итоговый список."""
+    p = open_project(src)
+    path = p.main_file("EventSubscription", name)
+    if not path.is_file():
+        raise OpPreconditionError(f"EventSubscription.{name} не найдена: {path}")
+    if not add and not remove:
+        raise OpPreconditionError("укажи --add и/или --remove")
+    return sk.change_sources(path, p.root, p.fmt, list(add), list(remove))
 
 
 def _base_object(base: Project, kind: str, name: str) -> tuple[str, str]:
@@ -464,7 +540,9 @@ def references(p: Project, kind: str, name: str, code: bool = True, limit: int =
     """Упоминания объекта в проекте вне его собственных файлов и манифеста: «файл:строка»."""
     ru_alts = RU[kind][1]
     alts = [f"{kind}\\w*", *ru_alts]
-    rx = re.compile(rf"(?<![\w.])(?:{'|'.join(alts)})\s*\.\s*{re.escape(name)}(?!\w)", re.I)
+    # и через коллекцию метаданных: Метаданные.РегламентныеЗадания.Имя, Metadata.Catalogs.Имя
+    rx = re.compile(rf"(?<![\w.])(?:(?:Метаданные|Metadata)\s*\.\s*)?(?:{'|'.join(alts)})\s*\.\s*"
+                    rf"{re.escape(name)}(?!\w)", re.I)
     bare = re.compile(rf"(?<![\w.]){re.escape(name)}\s*\.", re.I) if kind == "CommonModule" else None
     own = [x.resolve() for x in p.object_paths(kind, name)]
     hits = []
@@ -537,5 +615,9 @@ def delete(src: Path, ref: str) -> list[Path]:
         shutil.rmtree(trash)
     except OSError as e:
         print(f"[!] объект удалён из проекта, но корзина {trash} не убрана ({e}) — удали её вручную",
+              file=sys.stderr)
+    proc = sk.handler_of(text) if kind in ("EventSubscription", "ScheduledJob") else ""
+    if proc:
+        print(f"[i] процедура {proc} осталась в общем модуле — убери её, если её больше никто не вызывает",
               file=sys.stderr)
     return removed
