@@ -28,6 +28,18 @@ def test_dotenv_loaded_and_not_overriding(tmp_path, monkeypatch):
     assert "ZABBIX_URL" in loaded
 
 
+def test_launch_env_blank_from_mcp_json_is_unset(tmp_path, monkeypatch):
+    """`${ZABBIX_TOKEN:-}` в .mcp.json даёт пустую строку — она не должна закрывать значение из .env."""
+    m = _load()
+    (tmp_path / ".env").write_text("ZABBIX_URL=http://zbx\nZABBIX_TOKEN=t1\n", encoding="utf-8")
+    monkeypatch.setenv("ZABBIX_URL", "")
+    monkeypatch.setenv("ZABBIX_TOKEN", "")
+    monkeypatch.setenv("PROMETHEUS_URL", "http://prom")
+    m.load_launch_env(str(tmp_path))
+    assert (os.environ["ZABBIX_URL"], os.environ["ZABBIX_TOKEN"]) == ("http://zbx", "t1")
+    assert os.environ["PROMETHEUS_URL"] == "http://prom"
+
+
 def test_dotenv_missing_dir_noop(tmp_path):
     m = _load()
     assert m.load_dotenv_defaults(str(tmp_path / "нет_такого")) == {}
