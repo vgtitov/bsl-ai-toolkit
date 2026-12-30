@@ -227,6 +227,48 @@ def check_com_connector():
     return [(OK, name, f"CLSID и TypeLib зарегистрированы ({dll or clsid})")]
 
 
+EDT_BAD_JVM_FLAG = "-XX:+UseStringDeduplication"
+
+
+def check_edt_jvm_flags(products: str | Path | None = None) -> list[tuple[str, str, str]]:
+    """Флаг JVM в аргументах EDT, из-за которого EDT падает: баг HotSpot JDK-8333356 в таблице G1 String
+    Deduplication («aux_index does not match even or odd indices», hs_err_pid*.log), для JDK 17 исправления
+    нет. После краша бьётся кэш OSGi, и EDT не стартует с «протокол null» — лечится запуском с `-clean`.
+    Аргументы продукта лаунчер 1cedtstart держит в products.json, а не в 1cedt.ini."""
+    if products is None:
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            return []
+        products = Path(base) / "1C" / "1cedtstart" / "products.json"
+    try:
+        data = json.loads(Path(products).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return []                                   # лаунчера EDT нет — нечего проверять
+    except (OSError, ValueError) as e:
+        return [(WARN, "EDT: аргументы JVM", f"не смог прочитать {products} ({type(e).__name__})")]
+    items = data.get("data") if isinstance(data, dict) else None
+    invalid = (WARN, "EDT: аргументы JVM", f"структура {products} не такая, как ожидалось (data — список продуктов, "
+                                         f"args — список): проверь флаг {EDT_BAD_JVM_FLAG} вручную")
+    if not isinstance(items, list):
+        return [invalid]
+    bad = []
+    malformed = False
+    for product in items:
+        args = product.get("args") if isinstance(product, dict) else None
+        if not isinstance(args, list):
+            malformed = True
+            continue
+        if EDT_BAD_JVM_FLAG in args:
+            bad.append(str(product.get("name") or "?"))
+    findings = [invalid] if malformed else []
+    if bad:
+        findings.append((WARN, "EDT: аргументы JVM",
+                         f"{EDT_BAD_JVM_FLAG} у {', '.join(bad)} — с ним EDT периодически падает (JDK-8333356, "
+                         f"для JDK 17 исправления нет) и после краша не стартует до запуска с -clean. Убери флаг "
+                         f"из args в {products} при закрытом EDT"))
+    return findings or [(OK, "EDT: аргументы JVM", f"без {EDT_BAD_JVM_FLAG}")]
+
+
 STUCK_SHELL_HOURS = 2
 
 
@@ -705,6 +747,7 @@ def main():
     if not ns.local_only:
         results += check_unsafe_action_protection(ns.base)
     results += check_com_connector()
+    results += check_edt_jvm_flags()
     results += check_stuck_git_shells()
 
     if not cfg.exists():
