@@ -4,6 +4,8 @@
 !set_token.sh
 !set_token.cmd
 *secret*
+!scripts/set_secret.py
+!tests/test_set_secret.py
 *.key
 .env
 .env.*
