@@ -188,3 +188,99 @@ def test_base_is_required(monkeypatch):
     m = _load(monkeypatch)
     with pytest.raises(SystemExit):
         m.main(["check"])
+
+
+# DISCIPLINE_ALLOW_TEST_EDIT: новая подкоманда epf (внешние обработки БСП)
+def test_epf_fetch_saves_file(monkeypatch, tmp_path):
+    m = _load(monkeypatch)
+    import onec_metadata.apply.bsp as bsp
+    seen = {}
+
+    def fake_fetch(r, ib, user, pwd, *, object_name, epf, workdir, timeout):
+        seen.update(ib=ib, user=user, name=object_name, epf=epf)
+        return b"EPF"
+
+    monkeypatch.setattr(bsp, "fetch_external", fake_fetch)
+    monkeypatch.setenv("ONEC_IB_USER_ERP_TEST", "robot")
+    monkeypatch.setenv("ONEC_IB_PASS_ERP_TEST", "x")
+    out = tmp_path / "got.epf"
+    m.main(["epf", "fetch", "--base", str(tmp_path), "--contour", "ERP_TEST", "--object", "Обр",
+            "--out", str(out), "--workdir", str(tmp_path / "wd")])
+    assert out.read_bytes() == b"EPF"
+    assert seen["user"] == "robot" and seen["name"] == "Обр" and seen["epf"].endswith("СмоукРаннер.epf")
+
+
+def test_epf_update_passes_file_and_backup(monkeypatch, tmp_path):
+    m = _load(monkeypatch)
+    import onec_metadata.apply.bsp as bsp
+    seen = {}
+
+    def fake_update(r, ib, user, pwd, **kw):
+        seen.update(kw)
+        return bsp.UpdateResult(True, kw["backup"], "abc", "Обновлено")
+
+    monkeypatch.setattr(bsp, "update_external", fake_update)
+    new = tmp_path / "Новая.erf"
+    new.write_bytes(b"NEW")
+    m.main(["epf", "update", "--base", str(tmp_path), "--epf", str(new), "--object", "Отчёт",
+            "--backup-dir", str(tmp_path / "bk"), "--workdir", str(tmp_path / "wd")])
+    assert seen["data"] == b"NEW" and seen["object_name"] == "Отчёт" and seen["is_report"] is True
+    assert seen["file_name"] == "Новая.erf" and seen["backup"].parent == tmp_path / "bk"
+
+
+def test_epf_base_required_for_database_actions(monkeypatch):
+    m = _load(monkeypatch)
+    with pytest.raises(SystemExit, match="нужен --base"):
+        m.main(["epf", "list"])
+
+
+def test_epf_uses_base_registry_rules(monkeypatch, tmp_path):
+    """Имя из реестра: update без writable = true отклонён до обращения к базе, чтение работает."""
+    m = _load(monkeypatch)
+    import onec_metadata.apply.bsp as bsp
+    import onec_metadata.apply.runner as runner
+    reg = tmp_path / "bases.toml"
+    reg.write_text("[bases.DEMO_RO]\nconn = 'srv\\Demo'\nssh_host = 'demo-host'\nwritable = false\n"
+                   "[bases.DEMO_RW]\nconn = 'srv\\DemoRw'\nssh_host = 'demo-host'\nwritable = true\n", encoding="utf-8")
+    monkeypatch.setenv("ONEC_BASES_REGISTRY", str(reg))
+    for k in ("DEMO_RO", "DEMO_RW"):
+        monkeypatch.setenv(f"ONEC_IB_USER_{k}", "robot")
+        monkeypatch.setenv(f"ONEC_IB_PASS_{k}", "x")
+    calls = []
+
+    class R:
+        def makedirs(self, *a):
+            calls.append("makedirs")
+
+    monkeypatch.setattr(runner, "make_runner", lambda host: calls.append(host) or R())
+    monkeypatch.setattr(bsp, "list_external", lambda r, ib, *a, **k: calls.append(ib) or [])
+    monkeypatch.setattr(bsp, "update_external", lambda r, ib, u, p, **kw: calls.append(ib)
+                        or bsp.UpdateResult(False, kw["backup"], "abc"))
+    new = tmp_path / "Н.epf"
+    new.write_bytes(b"NEW")
+    update = ["epf", "update", "--epf", str(new), "--object", "Обр", "--backup-dir", str(tmp_path), "--workdir", "W"]
+    with pytest.raises(SystemExit, match="writable=true"):
+        m.main([*update, "--base", "demo_ro"])
+    assert calls == []
+    m.main(["epf", "list", "--base", "demo_ro", "--workdir", "W"])
+    m.main([*update, "--base", "demo_rw"])
+    assert calls == ["demo-host", "makedirs", r"srv\Demo", "demo-host", "makedirs", r"srv\DemoRw"]
+
+
+@pytest.mark.parametrize("argv", [["epf", "diff", "a.epf", "b.epf"], ["epf", "update", "--base", ".", "--epf", "a.epf"]])
+def test_epf_local_dump_is_removed_on_failure(monkeypatch, tmp_path, argv):
+    m = _load(monkeypatch)
+    import onec_metadata.apply.runner as runner
+    monkeypatch.setattr(m, "default_workdir", lambda host: str(tmp_path))
+    monkeypatch.setattr(m, "resolve_bin", lambda explicit=None: "1cv8")
+    monkeypatch.setattr(runner, "make_runner", lambda host: type("R", (), {"makedirs": lambda *a: None})())
+
+    def broken(epf, dst, work):
+        dst.mkdir(parents=True)
+        (dst / "Модуль.bsl").write_text("код", encoding="utf-8")
+        raise SystemExit("разбор не удался")
+
+    monkeypatch.setattr(m, "epf_dump", broken)
+    with pytest.raises(SystemExit, match="разбор не удался"):
+        m.main(argv)
+    assert list(tmp_path.rglob("*.bsl")) == []
