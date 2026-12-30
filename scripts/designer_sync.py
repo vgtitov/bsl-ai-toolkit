@@ -27,6 +27,10 @@
          (onec-data/ai_debug) см. docs/data-access-verification-runbook.md
   repo {update|lock|unlock|commit} --base ... [--host] [--contour] [--repo-key КЛЮЧ]
        [--objects "ОбщийМодуль.X"] [--comment "TICKET-1"] [--force] [--ext Имя]
+       [--version N]  — update: взять версию N, а не последнюю. Сравнить код двух версий:
+         update --version N → dump в old → update → dump в new → git diff --no-index old new
+         База нужна НЕ подключённая к хранилищу: в подключённой, где версия новее N, платформа ничего не
+         меняет и всё равно пишет «успешно завершено» (проверено на 8.3.27.1606).
        — хранилище; креды ONEC_REPO_PATH_/USER_/PASS_<КЛЮЧ>. lock/commit — только с явного
          разрешения разработчика (захват блокирует коллег).
   repo history --base ... [--from N | --since ДД.ММ.ГГГГ] [--md файл] [--approved файл] [--mark]
@@ -395,12 +399,12 @@ def objects_xml(objects) -> str:
             f"{rows}</Objects>\n")
 
 
-def repo_action(op, ext=None, objects_file=None, comment=None, force=False):
+def repo_action(op, ext=None, objects_file=None, comment=None, force=False, version=None):
     """(действие, аргументы) пакетного Конфигуратора для операции с хранилищем."""
     if op == "update":
         # -force = согласие на получение новых/удаление объектов; без него пакетное обновление на них остановится
-        action, args = "/ConfigurationRepositoryUpdateCfg", (["-Objects", objects_file] if objects_file else []) \
-            + (["-force"] if force else [])
+        action, args = "/ConfigurationRepositoryUpdateCfg", (["-v", str(version)] if version else []) \
+            + (["-Objects", objects_file] if objects_file else []) + (["-force"] if force else [])
     elif op == "lock":
         action, args = "/ConfigurationRepositoryLock", ["-Objects", objects_file, "-revised"]
     elif op == "unlock":
@@ -423,7 +427,7 @@ def repo_conn(path, user, password) -> str:
 
 
 def run_repo(r, base, user, password, repo, op, ext=None, objects=None, comment=None,
-             force=False, workdir=None):
+             force=False, workdir=None, version=None):
     """Захват/отпускание/помещение/обновление из хранилища ЧЕРЕЗ RUNNER. `repo` = (путь, логин, пароль).
     Успех платформы — не вердикт правки: после lock/load сверять повторной выгрузкой."""
     from onec_metadata.apply import dumpload
@@ -440,7 +444,7 @@ def run_repo(r, base, user, password, repo, op, ext=None, objects=None, comment=
     if objects:
         objects_file = workdir + rf"\repo_objects_{run_id}.xml"
         dumpload._put_text(r, objects_file, objects_xml(objects))
-    action, args = repo_action(op, ext, objects_file, comment, force)
+    action, args = repo_action(op, ext, objects_file, comment, force, version)
     try:
         dumpload._run_designer(r, base, user, password, repo_conn(*repo) + " " + action, args,
                                workdir + rf"\repo_{op}_{run_id}.log")
@@ -695,6 +699,7 @@ def main(argv=None):
     p.add_argument("--from", dest="from_version", type=int,
                    help="history: с номера версии (по умолчанию — после отметки --mark, иначе вся история)")
     p.add_argument("--since", help="history: с даты ДД.ММ.ГГГГ")
+    p.add_argument("--version", type=int, help="update: версия хранилища N вместо последней")
     p.add_argument("--md", help="history: записать описание в markdown-файл")
     p.add_argument("--approved", help="history: файл одобренных задач (по одной в строке) для сверки")
     p.add_argument("--ticket-re", default=r"[A-Z][A-Z0-9]+-\d+", help="history: шаблон номера задачи в комментарии")
@@ -741,13 +746,18 @@ def main(argv=None):
         # Нужна кириллица — передавать через файл-сценарий на хосте.
         if a.host and a.comment and not a.comment.isascii():
             raise SystemExit("repo commit --host: комментарий только ASCII (номер тикета), кириллица по ssh бьётся")
+        if a.version is not None and (a.op != "update" or a.version < 1):
+            raise SystemExit("--version N (N ≥ 1) — только для repo update")
         if a.op == "history":
             _repo_history(a, r, user, password, (path, ruser, rpass))
             return
         objects = [o.strip() for o in (a.objects or "").split(",") if o.strip()] or None
         run_repo(r, a.base, user, password, (path, ruser, rpass), a.op, a.ext, objects,
-                 a.comment, a.force)
+                 a.comment, a.force, version=a.version)
         print(f"[ok] repo {a.op} {a.base}" + (f" (объекты: {len(objects)})" if objects else ""))
+        if a.version:
+            print(f"[!] код версии {a.version} сверь выгрузкой: если база подключена к хранилищу и версия в ней новее, "
+                  "платформа её не меняет и ошибки не даёт. Нужна база, не подключённая к хранилищу", file=sys.stderr)
         return
 
     if a.cmd == "status":

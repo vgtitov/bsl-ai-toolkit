@@ -298,6 +298,25 @@ def test_repo_update_objects_and_force_explicit():
         ("/ConfigurationRepositoryUpdateCfg", ["-Objects", "f.xml", "-force"])
 
 
+def test_repo_update_to_version(monkeypatch, capsys):
+    import pytest
+    m = _load()
+    assert m.repo_action("update", ext="Ext", force=True, version=6) == \
+        ("/ConfigurationRepositoryUpdateCfg", ["-v", "6", "-force", "-Extension", "Ext"])
+    for key, value in {"ONEC_IB_USER": "u", "ONEC_IB_PASS": "p", "ONEC_REPO_PATH": "r",
+                       "ONEC_REPO_USER": "ru", "ONEC_REPO_PASS": "rp"}.items():
+        monkeypatch.setenv(key, value)
+    seen = {}
+    monkeypatch.setattr(m, "run_repo", lambda *a, **kw: seen.update(kw, op=a[5]))
+    m.main(["repo", "update", "--base", r"srv\Base", "--version", "6"])
+    assert seen == {"op": "update", "version": 6}
+    assert "не подключённая к хранилищу" in capsys.readouterr().err     # успех платформы здесь не доказательство
+    # молча проигнорированная версия опаснее отказа: человек решит, что смотрит на старый код
+    for argv in (["lock", "--objects", "X.Y", "--version", "6"], ["history", "--version", "6"], ["update", "--version", "0"]):
+        with pytest.raises(SystemExit, match="только для repo update"):
+            m.main(["repo", *argv, "--base", r"srv\Base"])
+
+
 def test_unsafe_chars_rejected_before_command_is_built():
     """Пароль ab"cd ef маска закрыла бы не целиком: отказ на входе, пока Runner собирает строку."""
     import pytest
