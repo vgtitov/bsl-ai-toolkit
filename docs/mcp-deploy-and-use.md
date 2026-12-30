@@ -25,7 +25,12 @@ uv run --with mcp --with openpyxl --with pytest pytest -q <repo>/tests/test_onec
 ```
 Регистрация для Claude Code — профиль `core/mcp/servers.json` раскладывается onboard'ом; для `onec-ops` задать env
 `ONEC_OPS_MCP=<repo>/mcp/onec_ops_mcp.py`. Опциональные env инструментов мониторинга:
-`ZABBIX_URL`, `ZABBIX_TOKEN` (read-only пользователь; уходит только на `ZABBIX_URL` или адрес пресета), `PROMETHEUS_URL`.
+`ZABBIX_URL`, `ZABBIX_TOKEN` (read-only пользователь), `PROMETHEUS_URL`.
+Задавайте адрес и токен Zabbix вместе: в одном `.env` или в окружении. Для токена из окружения
+разрешён только origin `ZABBIX_URL` из окружения (схема, узел, порт); если адрес там не задан,
+используется пресет, но не адрес из автоматически найденного `.env`.
+Для другого адреса требуется явно указать соответствующий доступ. Редиректы не выполняются, а ошибки
+содержат тип или числовой код без текста ответа и значений параметров.
 
 ### 1.3. Инструменты `onec-ops` и КОГДА их вызывать (read-only)
 - `tech_journal_parse(roots, events, min_duration, since, until, top)` — разбор ТЖ по каталогу/**группе

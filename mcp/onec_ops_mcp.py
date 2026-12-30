@@ -22,7 +22,7 @@ import re
 from collections import Counter
 
 
-def load_dotenv_defaults(*dirs):
+def load_dotenv_defaults(*dirs, _sources=None):
     """Подхватить KEY=VALUE из .env в указанных каталогах (по умолчанию: CWD, корень репо).
     Уже установленные переменные окружения НЕ перетираются — .env лишь дополняет.
     Возвращает {ключ: значение} реально добавленных. Секреты наружу не печатает."""
@@ -53,22 +53,33 @@ def load_dotenv_defaults(*dirs):
             if k and v and k not in os.environ:  # пустое значение = «взять дефолт», не выставляем
                 os.environ[k] = v
                 added[k] = v
+                if _sources is not None:
+                    _sources[k] = path
     return added
 
 
 def load_launch_env(*dirs):
     """Окружение при запуске сервера: `${ZABBIX_TOKEN:-}` из .mcp.json приходит пустой строкой — это
     «не задано», значение берём из .env. Общий загрузчик пустое не трогает: для пароля ИБ пусто — значение.
-    Адрес из окружения, а токен из .env с другим адресом — разные сервисы: такой токен не берём."""
+    Токен из .env принимаем только вместе с адресом из того же файла и для того же origin."""
     for k in ("ZABBIX_URL", "ZABBIX_TOKEN", "PROMETHEUS_URL"):
         if not os.environ.get(k):
             os.environ.pop(k, None)
     env_url = os.environ.pop("ZABBIX_URL", "")
-    added = load_dotenv_defaults(*dirs)
+    env_token = os.environ.get("ZABBIX_TOKEN")
+    sources = {}
+    added = load_dotenv_defaults(*dirs, _sources=sources)
+    file_url = added.get("ZABBIX_URL", "")
     if env_url:
-        file_url = added.pop("ZABBIX_URL", "")
+        added.pop("ZABBIX_URL", None)
         os.environ["ZABBIX_URL"] = env_url
-        if "ZABBIX_TOKEN" in added and file_url and _origin(file_url) != _origin(env_url):
+    elif env_token and "ZABBIX_URL" in added:
+        # Не назначать адрес из обнаруженного файла токену из окружения.
+        del added["ZABBIX_URL"], os.environ["ZABBIX_URL"]
+    if "ZABBIX_TOKEN" in added:
+        file_origin = _origin(file_url) if file_url else None
+        if (sources["ZABBIX_TOKEN"] != sources.get("ZABBIX_URL") or file_origin is None
+                or (env_url and _origin(env_url) != file_origin)):
             del added["ZABBIX_TOKEN"], os.environ["ZABBIX_TOKEN"]
     return added
 
@@ -78,7 +89,12 @@ def _origin(url):
     from urllib.parse import urlsplit
     try:
         u = urlsplit(url if "://" in url else "http://" + url)
-        return u.scheme.lower(), (u.hostname or "").lower(), u.port or {"http": 80, "https": 443}.get(u.scheme.lower())
+        scheme = u.scheme.lower()
+        defaults = {"http": 80, "https": 443}
+        port = u.port
+        if scheme not in defaults or not u.hostname or port == 0:
+            return None
+        return scheme, u.hostname.lower(), defaults[scheme] if port is None else port
     except ValueError:
         return None                                  # кривой адрес ни с чем не совпадёт
 
@@ -547,16 +563,17 @@ def diagnose_metrics(metrics, cores=None):
 # ============================================================================
 
 def zabbix_credentials(url="", token="", preset_url=""):
-    """(url, токен). Токен из ZABBIX_TOKEN уходит только настроенному сервису: ZABBIX_URL или адресу пресета.
+    """(url, токен). Токен из ZABBIX_TOKEN уходит на ZABBIX_URL; пресет — fallback, если URL не настроен.
     Для другого адреса токен передают явно, иначе чужой сервер получил бы его в заголовке."""
     env_url = os.environ.get("ZABBIX_URL", "")
     target = url or env_url or preset_url
     if token or not target:
         return target, token
     env_token = os.environ.get("ZABBIX_TOKEN", "")
-    trusted = {_origin(u) for u in (env_url, preset_url) if u} - {None}
-    if env_token and _origin(target) not in trusted:
-        raise RuntimeError("адрес не совпадает с настроенным Zabbix (ZABBIX_URL или пресет контура): "
+    configured = env_url or preset_url
+    trusted = _origin(configured) if configured else None
+    if env_token and (trusted is None or _origin(target) != trusted):
+        raise RuntimeError("адрес не совпадает с настроенным Zabbix (ZABBIX_URL, иначе пресет контура): "
                            "ZABBIX_TOKEN туда не отправляю, передай token для этого адреса явно")
     return target, env_token
 
@@ -577,19 +594,6 @@ def _http_post_json(url, payload, headers=None):
         return _json.loads(r.read().decode("utf-8"))
 
 
-def _safe_error(text, *secrets, limit=300):
-    """Текст ошибки сервера для показа: без токенов, паролей и длинных хвостов."""
-    text = str(text or "")
-    for s in secrets:
-        if s:
-            text = text.replace(str(s), "***")
-    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1***", text)
-    text = re.sub(r"\b[0-9a-fA-F]{32,}\b", "***", text)                          # сессия и API-токен Zabbix
-    text = re.sub(r"(?i)(\b(?:auth|token|sessionid|password|passwd)\b[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&}]+", r"\1***", text)
-    text = re.sub(r"(://)[^/\s@]+@", r"\1***@", text)
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
 def _post_supports_headers(post):
     """Принимает ли пользовательский _post третий аргумент headers (новая сигнатура)."""
     import inspect
@@ -604,9 +608,11 @@ def _zbx_call(url, method, params, auth=None, _post=None):
     """Вызов Zabbix JSON-RPC. Токен — заголовком Authorization: Bearer (6.4+/7.x;
     поле auth в payload deprecated в 7.0 и удалено в 7.2). Если переданный _post
     не принимает headers (старая сигнатура, по inspect), fallback — auth в payload (<7.2)."""
+    from http.client import HTTPException
+    from urllib.error import HTTPError
+
     payload = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1}
     post = _post or _http_post_json
-    secrets = (auth, (params or {}).get("password") if isinstance(params, dict) else None)
     try:
         if _post_supports_headers(post):
             resp = post(url, payload, {"Authorization": f"Bearer {auth}"} if auth else None)
@@ -614,12 +620,20 @@ def _zbx_call(url, method, params, auth=None, _post=None):
             if auth:
                 payload["auth"] = auth
             resp = post(url, payload)
-    except (OSError, ValueError) as e:                # сеть, HTTP-код, не-JSON; from None: в цепочке остался бы секрет
-        raise RuntimeError(_safe_error(f"Zabbix {method}: {type(e).__name__}: {e}", *secrets)) from None
+    except HTTPError as e:
+        status = f" {e.code}" if type(e.code) is int and 100 <= e.code <= 599 else ""
+        raise RuntimeError(f"Zabbix HTTPError{status}") from None
+    except (OSError, HTTPException):
+        raise RuntimeError("Zabbix: ошибка транспорта") from None
+    except ValueError:
+        raise RuntimeError("Zabbix: некорректный адрес или ответ") from None
     if isinstance(resp, dict) and resp.get("error"):
-        e = resp["error"]
-        e = f"{e.get('message', '')} {e.get('data', '')}" if isinstance(e, dict) else e
-        raise RuntimeError(_safe_error(f"Zabbix API error: {e}".strip(), *secrets))
+        error = resp["error"]
+        code = error.get("code") if isinstance(error, dict) else None
+        suffix = f" {code}" if type(code) is int and -32768 <= code <= -32000 else ""
+        if type(code) is int and code == -32602:
+            suffix += " (Invalid params)"
+        raise RuntimeError(f"Zabbix API error{suffix}")
     return resp.get("result") if isinstance(resp, dict) else resp
 
 

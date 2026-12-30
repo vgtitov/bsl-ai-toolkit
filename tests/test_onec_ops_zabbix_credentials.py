@@ -44,6 +44,57 @@ def test_preset_url_is_configured_service(monkeypatch):
     monkeypatch.delenv("ZABBIX_TOKEN")
     assert m.zabbix_credentials("http://other.example/") == ("http://other.example/", "")
 
+def test_preset_does_not_authorize_sending_token_of_configured_url():
+    other = "http://preset.example/"
+    assert m.zabbix_credentials(preset_url=other) == (HOME, SAMPLE)
+    with pytest.raises(RuntimeError, match="не отправляю"):
+        m.zabbix_credentials(other, preset_url=other)
+    assert m.zabbix_credentials(other, "explicit-sample", preset_url=other) == (other, "explicit-sample")
+
+def test_explicit_origin_port_cannot_match_default_port():
+    with pytest.raises(RuntimeError, match="не отправляю"):
+        m.zabbix_credentials("http://zbx.example:0/")
+
+def test_dotenv_url_does_not_bind_existing_environment_token(tmp_path, monkeypatch):
+    file_url = "http://file.example/"
+    (tmp_path / ".env").write_text(f"ZABBIX_URL={file_url}\n", encoding="utf-8")
+    monkeypatch.delenv("ZABBIX_URL")
+    added = m.load_launch_env(str(tmp_path))
+    assert "ZABBIX_URL" not in added and "ZABBIX_URL" not in os.environ
+    with pytest.raises(RuntimeError, match="не отправляю"):
+        m.zabbix_credentials(file_url)
+    assert m.zabbix_credentials(preset_url=HOME) == (HOME, SAMPLE)
+
+@pytest.mark.parametrize("configured_url", ["", HOME])
+def test_dotenv_does_not_pair_token_and_url_from_different_files(tmp_path, monkeypatch, configured_url):
+    a, b = tmp_path / "first", tmp_path / "second"
+    a.mkdir()
+    b.mkdir()
+    (a / ".env").write_text(f"ZABBIX_URL={HOME}\n", encoding="utf-8")
+    (b / ".env").write_text(f"ZABBIX_TOKEN={SAMPLE}\n", encoding="utf-8")
+    monkeypatch.setenv("ZABBIX_URL", configured_url)
+    monkeypatch.setenv("ZABBIX_TOKEN", "")
+    added = m.load_launch_env(str(a), str(b))
+    assert os.environ["ZABBIX_URL"] == HOME
+    assert "ZABBIX_TOKEN" not in os.environ and "ZABBIX_TOKEN" not in added
+
+def test_json_rpc_error_keeps_code_not_server_supplied_text():
+    def rejected(url, payload, headers):
+        return {"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32602, "message": "Invalid params", "data": "synthetic restricted diagnostic"}}
+
+    with pytest.raises(RuntimeError, match="-32602") as error:
+        m._zbx_call(HOME, "host.get", {}, SAMPLE, rejected)
+    assert "synthetic restricted diagnostic" not in str(error.value)
+
+def test_transport_does_not_serialize_remote_reason():
+    def rejected(url, payload, headers):
+        raise urllib.error.HTTPError(url, 503, "synthetic restricted reason", {}, None)
+
+    with pytest.raises(RuntimeError, match="HTTPError.*503") as error:
+        m._zbx_call(HOME, "host.get", {}, SAMPLE, rejected)
+    assert "synthetic restricted reason" not in str(error.value)
+
 
 @pytest.mark.parametrize("tool, args", [
     ("zabbix_api_tool", {"method": "host.get"}), ("zabbix_problems_tool", {}),
